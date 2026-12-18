@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""dotmoth — a small, offline 400 by 400 pixel editor for Linux.
+"""dotmoth — a small, offline pixel editor for Linux.
 
 Run with /usr/bin/python3 dotmoth.py. On Pop!_OS, Ubuntu or Debian use
 sudo apt install python3-pyqt5 python3-numpy python3-pil
@@ -7,21 +7,24 @@ sudo apt install python3-pyqt5 python3-numpy python3-pil
 import base64
 import hashlib
 import io
+import json
+import math
+import random
 import os
 import zlib
 import sys
-from array import array
 from pathlib import Path
 
 try:
     import numpy as np
     from PIL import Image
-    from PyQt5.QtCore import (QTimer, QElapsedTimer, Qt, QPoint, QPointF, QRect, QRectF, QSize, QEvent,
+    from PyQt5.QtCore import (QSettings, QTimer, QElapsedTimer, Qt, QPoint, QPointF, QRect, QRectF, QSize, QEvent,
                               QIODevice, QSaveFile, QStandardPaths, pyqtSignal)
-    from PyQt5.QtGui import (QColor, QFont, QIcon, QImage, QImageReader,
+    from PyQt5.QtGui import (QLinearGradient, QColor, QFont, QIcon, QImage, QImageReader,
                              QKeySequence, QPainter, QPainterPath, QPalette,
                              QPen, QPixmap, QPolygon)
-    from PyQt5.QtWidgets import (QApplication, QButtonGroup, QColorDialog,
+    from PyQt5.QtWidgets import (QCheckBox, QGridLayout, QProgressDialog, QScrollArea,
+                                 QApplication, QButtonGroup, QColorDialog,
                                  QComboBox, QDialog, QFileDialog, QFrame,
                                  QHBoxLayout, QLabel, QMainWindow, QMessageBox,
                                  QPushButton, QShortcut, QSizePolicy, QSlider,
@@ -33,11 +36,12 @@ except ImportError as error:
 
 SIDE = 400
 HISTORY = 64
-ZOOMS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)
+ZOOMS = (1/2048,1/1024,1/512,1/256,1/128,1/64,1/32,1/16,1/8,.25,.5,.75,1,2,3,4,6,8,12,16,24,32,48,64)
 INK, MUTED = '#2b273d', '#655f79'
 PAPER, LINE = '#fcfbff', '#d8d4e4'
 ACCENT, LILAC = '#6544ce', '#ede7ff'
-TOOLS = ('Pen', 'Fill', 'Dither', 'Pick')
+DARK,BASE,MATTE,DOT,SHADOW,HOVER=False,'#ffffff','#e9e7f1','#dbd8e7','#d0ccdf','#f1eef9'
+TOOLS = ('Pen', 'Fill', 'Pick', 'Dither', 'Gradient', 'Pattern')
 
 # Six columns, four values. The first column always includes real black and white.
 # Each column is a coordinated ramp, ordered from shadow to highlight.
@@ -101,13 +105,46 @@ SCHEMES = [
         000000 0c0c0c 181818 222222 2e2e2e 383838
         434343 4e4e4e 595959 646464 6f6f6f 7a7a7a
         858585 909090 9b9b9b a6a6a6 b1b1b1 bcbcbc
-        ffffff c7c7c7 d2d2d2 dddddd e8e8e8 f3f3f3''')
+        ffffff c7c7c7 d2d2d2 dddddd e8e8e8 f3f3f3'''),
+    ('Orchid rain', '''
+        000000 1c1537 2b225c 123d54 69245d 692331
+        47455e 4f3579 5850a8 136f87 b8408d de505b
+        a8aac3 965cc2 8e92f1 28c5c8 f282c7 ff9678
+        ffffff e8affc c5cdff 9bf0dc fbc8ed ffe7ac'''),
+    ('Tin robot', '''
+        000000 1c2738 253242 003e46 553433 73421b
+        41454e 364665 456077 19797d 9e4938 b87229
+        999fa8 607499 849cb3 6abcae dc6946 f4b545
+        ffffff c2c9de ccdae0 b9efcf ffa382 fdeca3'''),
+    ('Moss temple', '''
+        000000 251e2a 243235 233c32 43311c 5c2720
+        454040 594044 496068 4b6b3c 805a26 984335
+        ada795 96706a 7f9b91 8aac51 c09546 d26139
+        ffffff f1c4b4 c6d7c2 cde39a f4df87 ffaf73'''),
+    ('Hot circuit', '''
+        000000 1b0639 102071 073434 490c60 832403
+        44405a 4b1293 143bef 07856c b510b6 f54812
+        a198c1 974aff 02a3ff 07f17b ff35b3 ffa000
+        ffffff e0adff 93eaff b0ff55 ffadf3 fff13f'''),
+    ('Snow lantern', '''
+        000000 211d38 173350 143646 571d3c 7f3316
+        4f526d 493f75 3f669a 347887 993850 c65929
+        b6bdca 8e83b3 80a5d4 85bace e26462 ef9051
+        ffffff d4ccec c4def5 d8efea ffb7a0 ffe3a4'''),
+    ('Melon milk', '''
+        000000 321c36 2e354d 143d32 6d293f 70441f
+        5e5259 71375b 6467a8 337953 b7425b c27627
+        b5a5ab b57699 9aa3de 79c880 f77889 f6bc4c
+        ffffff f2c3d7 cde0ff d6f89f ffc9ac fff4c6''')
 ]
 SCHEMES = [(name, ['#' + code for code in colors.split()]) for name, colors in SCHEMES]
 
 
-def blank():
-    image = QImage(SIDE, SIDE, QImage.Format_RGB32)
+def blank(w=SIDE,h=SIDE):
+    check_size(w,h)
+    image = QImage(w, h, QImage.Format_RGB32)
+    if image.isNull():
+        raise MemoryError('Could not allocate the drawing.')
     image.fill(Qt.white)
     return image
 
@@ -143,40 +180,254 @@ def pattern(a, b, density):
             (a if density == 4 else b, a if density >= 2 else b))
 
 
-# A second image records the two-color material at each drawing pixel.
-# The high byte is the foreground mask of a 2 x 2 tile, in reading order.
-# The other 24 bits hold the XOR of its two RGB values, so either visible
-# pixel is enough to reconstruct both inks. A zero word is ordinary paint.
+# The first version of the animation format used one word per pixel. The
+# upper byte held a 2 x 2 bit mask and the rest the XOR of its two inks.
+# Continue to recognize those PNGs. A set top bit now indexes a recipe in
+# the tag layer's own table. The table follows the bitmap through undo/redo.
 TILES = (0, 1, 9, 11)
 TAG_KEY = 'dotmoth-fill-v1'
-PIXELS = SIDE * SIDE
+RECIPES = 'dotmoth-recipes'
+CUSTOM = 0x80000000
 NFRAMES, FRAME_MS = 40, 100
+PATTERNS = ('Slant', 'Weave', 'Dots', 'Crosses', 'Bricks', 'Waves', 'Zigzag', 'Speckle')
+BAYER = np.array([[0]],dtype=np.int16)
+for _ in range(3):
+    BAYER = np.block([[4*BAYER,4*BAYER+2],[4*BAYER+3,4*BAYER+1]])
+# One repeatable 16 × 16 speckle tile, shared by the editor and GIF exporter.
+SPECKLES = np.random.default_rng(451).permutation(256).reshape(16,16)
 
 
-def plain_tags():
-    tags = QImage(SIDE, SIDE, QImage.Format_ARGB32)
+def available_memory():
+    try:
+        with open('/proc/meminfo', encoding='ascii') as f:
+            for line in f:
+                if line.startswith('MemAvailable:'):
+                    return int(line.split()[1])*1024
+    except (OSError, ValueError):
+        pass
+    return 2*1024**3
+
+
+def check_size(w, h, movie=False):
+    if w < 1 or h < 1 or max(w,h) > 1000000:
+        raise ValueError('Choose positive dimensions up to 1,000,000 pixels per side.')
+    if movie and max(w,h) > 65535:
+        raise ValueError('The GIF format supports up to 65,535 pixels per side. You can still save a PNG.')
+    # Keep signed Qt byte counts valid and allow room for the editor, its
+    # two backing images, the previous state, and temporary working arrays.
+    if w*h >= (1<<29) or w*h*(144 if movie else 32) > available_memory()*0.78:
+        task = 'animate' if movie else 'edit'
+        raise ValueError(f'Not enough available memory to {task} {w} × {h} pixels. Try a smaller canvas.')
+
+
+def plain_tags(w=SIDE,h=SIDE):
+    tags = QImage(w,h,QImage.Format_ARGB32)
+    if tags.isNull():
+        raise MemoryError('Could not allocate the fill layer.')
     tags.fill(0)
     return tags
 
 
 def words(image):
-    """Return a read-only view. Keep the corresponding QImage alive."""
-    return np.frombuffer(image.constBits().asstring(PIXELS*4),
-                         dtype=np.uint32).reshape(SIDE, SIDE)
+    return np.frombuffer(image.constBits().asstring(image.byteCount()),
+                         dtype=np.uint32).reshape(image.height(),image.width())
 
 
-def phase_map():
-    y, x = np.ogrid[:SIDE, :SIDE]
-    return (((y & 1) << 1) | (x & 1)).astype(np.uint8)
+def writable(image):
+    # Never keep this view beyond a write to the current QImage.
+    ptr = image.bits()
+    ptr.setsize(image.byteCount())
+    return np.frombuffer(ptr, dtype=np.uint32).reshape(image.height(),image.width())
 
 
-def tile_colors(rgb, tags):
-    """The four possible output colors of each source pixel."""
-    mask = tags >> 24
-    other = tags & 0xffffff
-    first = (mask >> phase_map()) & 1
-    return np.stack([rgb ^ (other * (first ^ ((mask >> i) & 1)))
-                     for i in range(4)]).astype(np.uint32)
+def phase_map(w=SIDE,h=SIDE):
+    y,x = np.ogrid[:h,:w]
+    return (((y&1)<<1)|(x&1)).astype(np.uint8)
+
+
+def recipes(tags):
+    text = tags.text(RECIPES)
+    return json.loads(text) if text else []
+
+
+def store_recipes(tags, table):
+    tags.setText(RECIPES, json.dumps(table,separators=(',',':')) if table else '')
+
+
+def describe(kind, first, second, cell=1, levels=65, start=(0,0), end=(1,0), offset=(0,0)):
+    if kind=='Dither' and levels not in (1,2,3):
+        levels=2
+    return [kind, QColor(first).rgb() & 0xffffff, QColor(second).rgb() & 0xffffff,
+            int(cell),int(levels),*start,*end,*offset]
+
+
+def valid_recipe(data):
+    return (isinstance(data,list) and len(data)==11 and isinstance(data[0],str)
+            and data[0] in PATTERNS+('Linear','Radial','Dither')
+            and all(type(i) is int and abs(i)<2**29 for i in data[1:])
+            and min(data[1:3])>=0 and max(data[1:3])<=0xffffff
+            and 1<=data[3]<=64 and 1<=data[4]<=65
+            and (data[0]!='Dither' or data[4]<=3)
+            and (data[0] not in ('Linear','Radial') or data[4]>=2))
+
+
+def foreground(spec,x,y):
+    """Evaluate a material in paper coordinates, including in a moving GIF."""
+    kind,a,b,size,steps,x0,y0,x1,y1,ox,oy = spec
+    u,v = (x-ox)//size,(y-oy)//size
+    if kind in ('Linear','Radial'):
+        # Both distance and threshold use whole dots, even on a diagonal.
+        sx,sy = (x0-ox)//size,(y0-oy)//size
+        dx,dy = (x1-ox)//size-sx,(y1-oy)//size-sy
+        if dx==dy==0:
+            dx,dy = (x1>x0)-(x1<x0),(y1>y0)-(y1<y0)
+        norm = max(1,dx*dx+dy*dy)
+        if kind=='Linear':
+            d = ((u-sx)*dx+(v-sy)*dy)/norm
+        else:
+            d = np.hypot(u-sx,v-sy)/math.sqrt(norm)
+        # Quantize the ratio first. The number of bands is independent
+        # of the physical cell size and of the length of the drag.
+        fraction = np.rint((1-np.clip(d,0,1))*(steps-1))/(steps-1)
+        return BAYER[v%8,u%8] < np.rint(64*fraction)
+    if kind=='Dither':
+        return (TILES[steps] >> (2*(v%2)+u%2)) & 1 != 0
+    if kind=='Slant':
+        return (u+v)%5 == 0
+    if kind=='Weave':
+        return ((u-v)%7==0) | ((u+v)%7==0)
+    if kind=='Dots':
+        return ((u+3*((v//6)%2))%6-2)**2 + (v%6-2)**2 <= 2
+    if kind=='Crosses':
+        return ((u%7==3)&(np.abs(v%7-3)<3)) | ((v%7==3)&(np.abs(u%7-3)<3))
+    if kind=='Bricks':
+        return (v%5==0) | ((u+5*((v//5)%2))%10==0)
+    if kind=='Waves':
+        wave = np.array([0,0,1,2,2,2,1,0,0,-1,-2,-2,-2,-1],dtype=np.int32)
+        return (v-wave[u%14])%7==0
+    if kind=='Zigzag':
+        return (v-np.abs(u%8-4))%6 < 2
+    if kind=='Speckle':
+        return SPECKLES[v%16,u%16]<72
+    raise ValueError('Unknown fill pattern.')
+
+
+def color_field(spec,x,y):
+    return np.where(foreground(spec,x,y),np.uint32(spec[1]),np.uint32(spec[2]))
+
+
+def connected(image,x,y):
+    """Find a four-connected region once, then reuse it for each drag event."""
+    w,h=image.width(),image.height()
+    if not (0<=x<w and 0<=y<h):
+        return None
+    match=words(image)==image.pixel(x,y)
+    if match.all():
+        return (0,0,w,h,None)
+    # Consecutive equal pixels are horizontal runs. Visit a run once.
+    seen=np.zeros((h,w),dtype=bool)
+    spans={}
+    queue=[(x,y)]
+    x0,x1,y0,y1=x,x+1,y,y+1
+    def ranges(j):
+        if j not in spans:
+            line=match[j]
+            cuts=np.flatnonzero(np.diff(line,prepend=False,append=False))
+            spans[j]=(cuts[::2],cuts[1::2])
+        return spans[j]
+    while queue:
+        i,j=queue.pop()
+        if seen[j,i]:
+            continue
+        starts,ends=ranges(j)
+        k=ends.searchsorted(i,side='right')
+        lo,hi=int(starts[k]),int(ends[k])
+        seen[j,lo:hi]=True
+        x0,x1,y0,y1=min(x0,lo),max(x1,hi),min(y0,j),max(y1,j+1)
+        for adj in (j-1,j+1):
+            if 0<=adj<h:
+                starts2,ends2=ranges(adj)
+                k=int(ends2.searchsorted(lo,side='right'))
+                while k<len(starts2) and starts2[k]<hi:
+                    p=int(starts2[k])
+                    if not seen[adj,p]:
+                        queue.append((p,adj))
+                    k+=1
+    return x0,y0,x1,y1,seen[y0:y1,x0:x1].copy()
+
+
+def paint_region(image,tags,area,spec,preview=False):
+    """Apply one ordered pattern, in strips to bound temporary memory."""
+    if area is None:
+        return
+    x0,y0,x1,y1,mask=area
+    kind,a,b,size,steps=spec[:5]
+    code=0
+    if tags is not None and not preview:
+        if a!=b:
+            if kind=='Dither' and size==1:
+                code=(TILES[steps]<<24)|(a^b)
+            else:
+                table=recipes(tags)
+                if spec not in table:
+                    table.append(spec)
+                    store_recipes(tags,table)
+                code=CUSTOM|table.index(spec)
+        section=writable(tags)[y0:y1,x0:x1]
+        if mask is None:
+            section[:]=code
+        else:
+            section[mask]=code
+    dest=writable(image)
+    x=np.arange(x0,x1,dtype=np.int64)[None,:]
+    rows=max(1,262144//(x1-x0))
+    for lo in range(y0,y1,rows):
+        hi=min(lo+rows,y1)
+        pixels=dest[lo:hi,x0:x1]
+        if a==b:
+            data=np.uint32(0xff000000|a)
+        else:
+            y=np.arange(lo,hi,dtype=np.int64)[:,None]
+            data=color_field(spec,x,y)|np.uint32(0xff000000)
+        if mask is None:
+            pixels[:]=data
+        else:
+            np.copyto(pixels,data,where=mask[lo-y0:hi-y0])
+
+
+def flood(image,x,y,primary,secondary=None,density=2,tags=None,cell=1,kind='Dither'):
+    spec=describe(kind,primary,secondary or primary,cell,density)
+    paint_region(image,tags,connected(image,x,y),spec)
+
+
+def resize_art(image,tags,w,h,anchor=4):
+    """Pad or crop without resampling. Translate the texture origin as well."""
+    check_size(w,h)
+    dx=((w-image.width())*(anchor%3))//2
+    dy=((h-image.height())*(anchor//3))//2
+    dest,marks=blank(w,h),plain_tags(w,h)
+    sx,sy=max(0,-dx),max(0,-dy)
+    tx,ty=max(0,dx),max(0,dy)
+    width,height=min(image.width()-sx,w-tx),min(image.height()-sy,h-ty)
+    for src,out in ((image,dest),(tags,marks)):
+        writable(out)[ty:ty+height,tx:tx+width]=words(src)[sy:sy+height,sx:sx+width]
+    table=recipes(tags)
+    for spec in table:
+        for i in (5,7,9):
+            spec[i]+=dx
+            spec[i+1]+=dy
+    store_recipes(marks,table)
+    shift=(dx&1)+2*(dy&1)
+    if shift:
+        # Rotate v1's phase bits when padding by an odd number of pixels.
+        words_out=writable(marks)
+        rot=np.arange(256,dtype=np.uint32)
+        for mask in range(1,16):
+            rot[mask]=sum(((mask>>(j^shift))&1)<<j for j in range(4))
+        for y in range(0,h,128):
+            block=words_out[y:y+128]
+            block[:]=(rot[block>>24]<<24)|(block&0xffffff)
+    return dest,marks
 
 
 def guess_tags(image):
@@ -185,17 +436,34 @@ def guess_tags(image):
     Require repetitions two pixels apart to avoid treating a corner or
     isolated dot as a dither. Use overlapping windows to cover edges.
     """
+    w,h=image.width(),image.height()
+    if min(w,h)<2:
+        return plain_tags(w,h)
+    if w*h>1500000:
+        # Use overlapping windows so old artwork can be recognized without
+        # allocating dozens of full-resolution temporary arrays.
+        out=plain_tags(w,h)
+        for y in range(0,h,768):
+            for x in range(0,w,768):
+                x0,y0=max(x-8,0),max(y-8,0)
+                w1,h1=min(w-x,768),min(h-y,768)
+                piece=image.copy(x0,y0,min(w,x+w1+8)-x0,min(h,y+h1+8)-y0)
+                sub=guess_tags(piece)
+                writable(out)[y:y+h1,x:x+w1]=words(sub)[y-y0:y-y0+h1,x-x0:x-x0+w1]
+        return out
     rgb = words(image) & 0xffffff
+    if np.all(rgb==rgb[0,0]):
+        return plain_tags(w,h)
     tags = np.zeros_like(rgb)
     # At every window align colors to the document's even/even origin.
-    y, x = np.mgrid[:SIDE-1, :SIDE-1]
+    y, x = np.mgrid[:h-1, :w-1]
     a, b, c, d = [rgb[y+((y^(i>>1))&1), x+((x^i)&1)] for i in range(4)]
     mask = np.zeros_like(a)
     mask[(a != b) & (b == c) & (c == d)] = 1
     mask[(a == d) & (b == c) & (a != b)] = 9
     mask[(a == b) & (b == d) & (a != c)] = 11
     if not np.any(mask):
-        return plain_tags()
+        return plain_tags(w,h)
     code = (mask << 24) | (a ^ c)
     key = ((code.astype(np.uint64) << 24) | a) * (mask != 0)
     same = np.zeros_like(mask, dtype=bool)
@@ -206,18 +474,18 @@ def guess_tags(image):
         valid[2:] |= hit
     for dy in (0,1):
         for dx in (0,1):
-            part = tags[dy:dy+SIDE-1, dx:dx+SIDE-1]
+            part = tags[dy:dy+h-1, dx:dx+w-1]
             np.copyto(part, code, where=same)
     # Complete partial tiles on curved or diagonal edges, only where the
     # actual pixel matches the candidate ink at its fixed screen position.
     for _ in range(2):
         missing = tags == 0
         n = tags.copy()
-        bit = ((n >> 24) >> phase_map()) & 1
+        bit = ((n >> 24) >> phase_map(w,h)) & 1
         for dy, dx in ((1,0),(-1,0),(0,1),(0,-1)):
             near = np.roll(n,(dy,dx),(0,1))
             expected = np.roll(rgb ^ (bit * (n & 0xffffff)), (dy,dx), (0,1))
-            expected ^= (((near >> 24) >> phase_map()) & 1) * (near & 0xffffff)
+            expected ^= (((near >> 24) >> phase_map(w,h)) & 1) * (near & 0xffffff)
             ok = missing & (near != 0) & (expected == rgb)
             if dy:
                 ok[0 if dy > 0 else -1] = False
@@ -225,124 +493,108 @@ def guess_tags(image):
                 ok[:, 0 if dx > 0 else -1] = False
             tags[ok] = near[ok]
             missing[ok] = False
-    return QImage(tags.data,SIDE,SIDE,SIDE*4,QImage.Format_ARGB32).copy()
+    return QImage(tags.data,w,h,w*4,QImage.Format_ARGB32).copy()
 
 
 def pixel_hash(image):
-    return hashlib.sha256(words(image).astype('<u4', copy=False).tobytes()).digest()
+    return hashlib.sha256(words(image).astype('<u4',copy=False).tobytes()).digest()
 
 
-def pack_tags(image, tags):
-    data = words(tags).astype('<u4', copy=False).tobytes()
-    raw = pixel_hash(image) + zlib.compress(data, 6)
-    return base64.b64encode(raw).decode('ascii')
+def pack_tags(image,tags):
+    # Compact unused recipes before writing to avoid keeping erased colors.
+    codes=words(tags).copy()
+    table=recipes(tags)
+    active=[]
+    if table:
+        used=np.unique(codes[codes>=CUSTOM])
+        if len(used):
+            active=[table[int(i)-CUSTOM] for i in used]
+            lookup=np.zeros(len(table),dtype=np.uint32)
+            lookup[used-CUSTOM]=np.arange(len(used),dtype=np.uint32)|CUSTOM
+            for y in range(0,len(codes),128):
+                block=codes[y:y+128]
+                mask=block>=CUSTOM
+                block[mask]=lookup[block[mask]-CUSTOM]
+    meta=json.dumps(active,separators=(',',':')).encode('ascii')
+    raw=len(meta).to_bytes(4,'little')+meta+codes.astype('<u4',copy=False).tobytes()
+    data=pixel_hash(image)+zlib.compress(raw,6)
+    return 'v2.'+base64.b64encode(data).decode('ascii')
 
 
-def restore_tags(image, text):
-    # Third-party editors sometimes preserve metadata after modifying pixels.
-    # Validate both the bitmap fingerprint and the decompressed size.
-    if text and len(text) < 900000:
+def restore_tags(image,text):
+    w,h=image.width(),image.height()
+    if text and len(text)<w*h*8+24000000:
         try:
-            raw = base64.b64decode(text, validate=True)
-            if raw[:32] == pixel_hash(image):
-                inflater = zlib.decompressobj()
-                data = inflater.decompress(raw[32:], PIXELS*4+1)
-                if len(data) == PIXELS*4 and inflater.eof:
-                    tags = np.frombuffer(data,dtype='<u4').astype(np.uint32)
-                    if np.all(np.isin(tags >> 24, TILES)):
-                        return QImage(tags.data, SIDE, SIDE, SIDE*4, QImage.Format_ARGB32).copy()
-        except (ValueError, zlib.error):
+            version2=text.startswith('v2.')
+            raw=base64.b64decode(text[3:] if version2 else text,validate=True)
+            if raw[:32]!=pixel_hash(image):
+                raise ValueError()
+            decoder=zlib.decompressobj()
+            data=decoder.decompress(raw[32:],w*h*4+16777216+5)
+            if not decoder.eof:
+                raise ValueError()
+            offset=0
+            table=[]
+            if version2:
+                offset=4+int.from_bytes(data[:4],'little')
+                if offset>16777220 or len(data)!=offset+w*h*4:
+                    raise ValueError()
+                table=json.loads(data[4:offset].decode('ascii'))
+                if not isinstance(table,list) or not all(valid_recipe(rec) for rec in table):
+                    raise ValueError()
+            if len(data)!=offset+w*h*4:
+                raise ValueError()
+            codes=np.frombuffer(data,dtype='<u4',offset=offset).astype(np.uint32)
+            if np.any((codes>=0x10000000)&(codes<CUSTOM)) or np.any(codes>=CUSTOM+len(table)):
+                raise ValueError()
+            tags=plain_tags(w,h)
+            writable(tags)[:]=codes.reshape(h,w)
+            store_recipes(tags,table)
+            return tags
+        except (ValueError,TypeError,OverflowError,RecursionError,zlib.error):
             pass
     return guess_tags(image)
 
 
-def flood(image, x, y, primary, secondary=None, density=2, tags=None):
-    """Replace only the four-connected region under the pointer.
-
-    Track visits separately so the old paint may be one of the dither colors.
-    A run goes into the stack once, already painted, even on a solid background.
-    """
-    w, h = image.width(), image.height()
-    if not (0 <= x < w and 0 <= y < h):
-        return
-    a = QColor(primary).rgb()
-    b = QColor(secondary).rgb() if secondary is not None else a
-    old = image.pixel(x, y)
-    if old == a == b and tags is None:
-        return
-    rows = [memoryview(array('I', pair) * ((w+1)//2)) for pair in pattern(a, b, density)]
-    ptr = image.bits()
-    ptr.setsize(image.byteCount())
-    pixels = memoryview(ptr).cast('I')
-    if tags is not None:
-        tag_ptr = tags.bits()
-        tag_ptr.setsize(tags.byteCount())
-        tag_pixels = memoryview(tag_ptr).cast('I')
-        code = ((TILES[density] << 24) | (a ^ b)) if a != b else 0
-        tag_row = memoryview(array('I', [code]) * w)
-    seen = bytearray(w * h)
-    stack = []
-
-    def run(i, row):
-        base = row * w
-        lo, hi = i, i+1
-        while lo > base and not seen[lo-1] and pixels[lo-1] == old:
-            lo -= 1
-        while hi < base+w and not seen[hi] and pixels[hi] == old:
-            hi += 1
-        seen[lo:hi] = b'\1' * (hi-lo)
-        pixels[lo:hi] = rows[row & 1][lo-base:hi-base]
-        if tags is not None:
-            tag_pixels[lo:hi] = tag_row[:hi-lo]
-        stack.append((row, lo-base, hi-base))
-        return hi
-
-    run(y*w+x, y)
-    while stack:
-        row, lo, hi = stack.pop()
-        for neighbor in (row-1, row+1):
-            if 0 <= neighbor < h:
-                i, limit = neighbor*w+lo, neighbor*w+hi
-                while i < limit:
-                    if not seen[i] and pixels[i] == old:
-                        i = run(i, neighbor)
-                    else:
-                        i += 1
-
-
-def write_png(image, path, tags=None):
-    """Write atomically so a failed export leaves an existing file intact."""
-    output = QSaveFile(str(path))
+def write_png(image,path,tags=None):
+    output=QSaveFile(str(path))
     if not output.open(QIODevice.WriteOnly):
         raise OSError(output.errorString())
     if tags is not None:
-        image = QImage(image)
-        image.setText(TAG_KEY, pack_tags(image, tags))
-    if not image.save(output, 'PNG'):
+        image=QImage(image)
+        text=pack_tags(image,tags)
+        for i in range(0,len(text),480000):
+            key=TAG_KEY if not i else TAG_KEY+'-'+str(i//480000)
+            image.setText(key,text[i:i+480000])
+    if not image.save(output,'PNG'):
         output.cancelWriting()
         raise OSError('Could not encode the PNG.')
     if not output.commit():
         raise OSError(output.errorString())
 
 
-def read_png(path, with_tags=False):
-    reader = QImageReader(str(path), b'png')
+def read_png(path,with_tags=False):
+    reader=QImageReader(str(path),b'png')
     reader.setAutoDetectImageFormat(False)
     if not reader.canRead():
         raise ValueError('Choose a valid PNG file.')
-    if reader.size() != QSize(SIDE, SIDE):
-        raise ValueError('Please choose a 400 × 400 PNG. This canvas has a fixed size.')
-    original = reader.read()
+    w,h=reader.size().width(),reader.size().height()
+    check_size(w,h)
+    original=reader.read()
     if original.isNull():
         raise ValueError(reader.errorString())
     original.setDevicePixelRatio(1)
-    image = blank()
-    painter = QPainter(image)
-    painter.drawImage(0, 0, original)
+    image=blank(w,h)
+    painter=QPainter(image)
+    painter.drawImage(0,0,original)
     painter.end()
     if with_tags:
-        return image, original.hasAlphaChannel(), restore_tags(image, original.text(TAG_KEY))
-    return image, original.hasAlphaChannel()
+        keys=set(original.textKeys())
+        values=[original.text(TAG_KEY)]
+        while TAG_KEY+'-'+str(len(values)) in keys:
+            values.append(original.text(TAG_KEY+'-'+str(len(values))))
+        return image,original.hasAlphaChannel(),restore_tags(image,''.join(values))
+    return image,original.hasAlphaChannel()
 
 
 class Wiggle:
@@ -352,50 +604,84 @@ class Wiggle:
     separately, using the destination's parity for a patterned material.
     No frame is derived from a previous frame, so motion cannot accumulate.
     """
-    def __init__(self, image, tags):
-        rgb = words(image) & 0xffffff
-        material = words(tags)
-        tiles = tile_colors(rgb, material)
-        # Quantize at most once. Preview and export use the same indexed data.
-        colors, inverse = np.unique(tiles, return_inverse=True)
-        self.reduced = colors.size > 256
+    def __init__(self,image,tags):
+        self.w,self.h=image.width(),image.height()
+        check_size(self.w,self.h,True)
+        self.n=self.w*self.h
+        self.grid=np.arange(self.n,dtype=np.int32)
+        rgb=words(image)&0xffffff
+        material=words(tags)
+        self.codes=material.ravel()
+        self.programs=recipes(tags)
+        self.rgb=rgb.ravel()
+        # Old 2 x 2 fills need a normalized color so all cells in the
+        # same material count as one area during edge repair.
+        legacy=(material!=0)&(material<CUSTOM)
+        base=rgb.copy()
+        if legacy.any():
+            bits=material>>24
+            bits=((bits>>phase_map(self.w,self.h))^bits)&1
+            base[legacy]^=((material&0xffffff)*bits)[legacy]
+        base[material>=CUSTOM]=0
+        self.materials=(base.astype(np.uint64)|(material.astype(np.uint64)<<24)).ravel()
+        self.fixed=bool((self.materials==self.materials[0]).all())
+        # Pick a single shared palette, including alternate inks that only
+        # become visible when a boundary moves.
+        extra=[]
+        for code in np.unique(material[material>=CUSTOM]):
+            extra.extend(self.programs[int(code)-CUSTOM][1:3])
+        if legacy.any():
+            extra.extend(np.unique((rgb[legacy]^material[legacy])&0xffffff).tolist())
+        colors=np.union1d(np.unique(rgb),np.asarray(extra,dtype=np.uint32))
+        self.reduced=len(colors)>256
         if not self.reduced:
-            self.palette = np.column_stack([(colors >> bit) & 255 for bit in (16,8,0)]).astype(np.uint8)
-            self.inks = inverse.astype(np.uint8).reshape(4, PIXELS)
+            self.palette=np.column_stack([(colors>>b)&255 for b in (16,8,0)]).astype(np.uint8)
+            self.indices=np.searchsorted(colors,self.rgb).astype(np.uint8)
         else:
-            samples = tiles.reshape(4*SIDE, SIDE)
-            triplets = np.stack([(samples >> bit) & 255 for bit in (16,8,0)], axis=2)
-            quantized = Image.fromarray(triplets.astype(np.uint8)).quantize(256,method=0,dither=0)
-            self.inks = np.asarray(quantized).reshape(4, PIXELS)
-            self.palette = np.array(quantized.getpalette(),dtype=np.uint8).reshape(-1,3)
-        self.table = [0xff000000 | (int(r)<<16) | (int(g)<<8) | int(b)
-                      for r,g,b in self.palette]
-        self.phase = phase_map().ravel().astype(np.int32) * PIXELS
-        self.grid = np.arange(PIXELS,dtype=np.int32)
-        self.fixed = bool(np.all(tiles == tiles[:,0:1,0:1]))
-        self._trace_fine_lines(rgb, material)
-        # One label per material, regardless of which dot is visible.
-        self.materials = (tiles[0].astype(np.uint64) | (material.astype(np.uint64)<<24)).ravel()
-        self.interior = np.zeros((SIDE,SIDE),dtype=bool)
-        lab = self.materials.reshape(SIDE,SIDE)
+            pixels=np.stack([(rgb>>b)&255 for b in (16,8,0)],axis=2).astype(np.uint8)
+            q=Image.fromarray(pixels).quantize(256,method=0,dither=0)
+            self.indices=np.asarray(q).ravel()
+            self.palette=np.asarray(q.getpalette(),dtype=np.uint8).reshape(-1,3)
+        self.table=[0xff000000|(int(r)<<16)|(int(g)<<8)|int(b) for r,g,b in self.palette]
+        self.color_ids={c&0xffffff:i for i,c in enumerate(self.table)}
+        self._trace_fine_lines(rgb,material)
+        self.interior=np.zeros((self.h,self.w),dtype=bool)
+        if min(self.w,self.h)<3:
+            self.interior=self.interior.ravel()
+            self.tips=self.interior
+        else:
+            self._prepare_edges()
+        self.frames={}
+        self.settings=None
+        self.configure()
+
+    def color_id(self,value):
+        code=int(value)
+        if code not in self.color_ids:
+            rgb=np.array([(code>>k)&255 for k in (16,8,0)],dtype=np.int32)
+            self.color_ids[code]=int(np.argmin(((self.palette-rgb)**2).sum(axis=1)))
+        return self.color_ids[code]
+
+    def _prepare_edges(self):
+        lab = self.materials.reshape(self.h,self.w)
         mid = lab[1:-1,1:-1]
         # A pixel qualifies for isolated-fill cleanup only if it was
         # part of a solid 3 x 3 patch. Never prune slender diagonal ink.
         patch = np.ones_like(mid,dtype=bool)
         for y in range(3):
             for x in range(3):
-                patch &= lab[y:y+SIDE-2,x:x+SIDE-2] == mid
+                patch &= lab[y:y+self.h-2,x:x+self.w-2] == mid
         for y in range(3):
             for x in range(3):
-                self.interior[y:y+SIDE-2,x:x+SIDE-2] |= patch
+                self.interior[y:y+self.h-2,x:x+self.w-2] |= patch
         self.interior = self.interior.ravel()
         # Include tips a step or two from a solid patch, but only when
         # the tip has become completely surrounded by one other color.
-        near = self.interior.reshape(SIDE,SIDE).copy()
+        near = self.interior.reshape(self.h,self.w).copy()
         for _ in range(2):
             grown = near.copy()
             for y,x in ((1,0),(0,1),(1,2),(2,1)):
-                view = np.s_[y:y+SIDE-2,x:x+SIDE-2]
+                view = np.s_[y:y+self.h-2,x:x+self.w-2]
                 grown[1:-1,1:-1] |= near[view] & (lab[view]==mid)
             near = grown
         self.tips = near.ravel()
@@ -414,19 +700,19 @@ class Wiggle:
                         ((pad[:-2,1:-1]!=key) & (pad[2:,1:-1]!=key)))
         ids = np.flatnonzero(fine).astype(np.int32)
         # Photographic texture is not a set of one-pixel line drawings.
-        if len(ids) > PIXELS//2:
+        if len(ids) > self.n//2 or min(self.w,self.h)<2:
             ids = np.empty(0,dtype=np.int32)
         self.fine = ids
-        self.py, self.px = [d.astype(np.float32) for d in np.divmod(ids,SIDE)]
+        self.py, self.px = [d.astype(np.float32) for d in np.divmod(ids,self.w)]
         if len(ids) == 0:
             return
-        which = np.full(PIXELS,-1,dtype=np.int32)
+        which = np.full(self.n,-1,dtype=np.int32)
         which[ids] = np.arange(len(ids),dtype=np.int32)
         a,b = [],[]
         for dx,dy in ((1,0),(-1,1),(0,1),(1,1)):
-            ix = np.flatnonzero((self.px+dx>=0) & (self.px+dx<SIDE) &
-                                (self.py+dy<SIDE)).astype(np.int32)
-            j = ids[ix]+dx+dy*SIDE
+            ix = np.flatnonzero((self.px+dx>=0) & (self.px+dx<self.w) &
+                                (self.py+dy<self.h)).astype(np.int32)
+            j = ids[ix]+dx+dy*self.w
             ok = (which[j]>=0) & (rgb.ravel()[j] == rgb.ravel()[ids[ix]])
             a.append(ix[ok])
             b.append(which[j[ok]])
@@ -448,51 +734,52 @@ class Wiggle:
         rng = np.random.default_rng(seed)
         self.layers = []
         for pitch, weight in ((34+amount*2,.75),(9+amount*2,.54),(4+amount*1.35,.14)):
-            n = int(round(SIDE/pitch))
-            self.layers.append(rng.standard_normal((2*len(freq),2,n,n)).astype(np.float32)*weight)
+            rows,cols = max(1,round(self.h/pitch)),max(1,round(self.w/pitch))
+            self.layers.append(rng.standard_normal((2*len(freq),2,rows,cols)).astype(np.float32)*weight)
         # Pin only the component normal to the paper edge. This also prevents
         # outside colors from being introduced along a filled canvas border.
-        t = np.arange(SIDE,dtype=np.float32)
-        self.pin = np.minimum(1,np.minimum(t,t[::-1])/(2*amount+3))
-        self.pin = (self.pin*amount).astype(np.float32)
+        def pin(span):
+            t = np.arange(span,dtype=np.float32)
+            return (amount*np.minimum(1,np.minimum(t,t[::-1])/(2*amount+3))).astype(np.float32)
+        self.pin_x,self.pin_y=pin(self.w),pin(self.h)
 
     def displacement(self, frame):
-        out = np.zeros((2,SIDE,SIDE),dtype=np.float32)
+        out = np.zeros((2,self.h,self.w),dtype=np.float32)
         weights = self.weights[frame % NFRAMES]
         for layer in self.layers:
             # Smooth the motion, never the artwork. PIL mode F keeps subpixel
             # precision until the final sampling of the original pixel grid.
             small = np.einsum('i,ijkl->jkl',weights,layer)
             for axis in (0,1):
-                out[axis] += np.asarray(Image.fromarray(small[axis]).resize((SIDE,SIDE),resample=3))
+                out[axis] += np.asarray(Image.fromarray(small[axis]).resize((self.w,self.h),resample=3))
         out *= .73
         np.tanh(out,out=out)
-        out[0] *= self.pin[None,:]
-        out[1] *= self.pin[:,None]
+        out[0] *= self.pin_x[None,:]
+        out[1] *= self.pin_y[:,None]
         return out.reshape(2,-1)
 
     def source_map(self, frame):
         dx,dy = self.displacement(frame)
-        src = self.grid - np.rint(dx).astype(np.int32) - np.rint(dy).astype(np.int32)*SIDE
+        src = self.grid - np.rint(dx).astype(np.int32) - np.rint(dy).astype(np.int32)*self.w
         if self.fine.size:
             # Invert the continuous sampling field at the original ink
             # centers. Do not round inside the iteration, as that can
             # oscillate by one pixel on either side of a diagonal.
             u,v = self.px,self.py
             for _ in range(5):
-                ix = np.minimum(u.astype(np.int32),SIDE-2)
-                iy = np.minimum(v.astype(np.int32),SIDE-2)
+                ix = np.minimum(u.astype(np.int32),self.w-2)
+                iy = np.minimum(v.astype(np.int32),self.h-2)
                 a,b = u-ix.astype(np.float32), v-iy.astype(np.float32)
-                idx = ix+iy*SIDE
+                idx = ix+iy*self.w
                 def at(f):
                     upper = f[idx]*(1-a)+f[idx+1]*a
-                    lower = f[idx+SIDE]*(1-a)+f[idx+SIDE+1]*a
+                    lower = f[idx+self.w]*(1-a)+f[idx+self.w+1]*a
                     return upper*(1-b)+lower*b
-                u = np.clip(self.px + at(dx),0,SIDE-1)
-                v = np.clip(self.py + at(dy),0,SIDE-1)
+                u = np.clip(self.px + at(dx),0,self.w-1)
+                v = np.clip(self.py + at(dy),0,self.h-1)
             x = np.rint(u).astype(np.int32)
             y = np.rint(v).astype(np.int32)
-            src[x + SIDE*y] = self.fine
+            src[x + self.w*y] = self.fine
             a,b = self.link_a,self.link_b
             gaps = (np.abs(x[a]-x[b])>1) | (np.abs(y[a]-y[b])>1)
             if gaps.any():
@@ -504,73 +791,113 @@ class Wiggle:
                     step = j/length[which]
                     ix = x[u]+np.rint((x[v]-x[u])*step).astype(np.int32)
                     iy = y[u]+np.rint((y[v]-y[u])*step).astype(np.int32)
-                    src[ix+SIDE*iy] = self.fine[u]
+                    src[ix+self.w*iy] = self.fine[u]
+        if min(self.w,self.h)<3:
+            return src
         # At a sharp bend, independent X and Y rounding can strand a
         # single fill pixel on the other side of the pen. Correct only
         # artifacts from broad areas, leaving intended dots and thin lines.
         flat = self.materials[src]
-        lab = flat.reshape(SIDE,SIDE)
+        lab = flat.reshape(self.h,self.w)
         mid = lab[1:-1,1:-1]
         y,x = np.nonzero((mid!=lab[:-2,1:-1]) & (mid!=lab[2:,1:-1]) &
                          (mid!=lab[1:-1,:-2]) & (mid!=lab[1:-1,2:]))
-        candidates = (y+1)*SIDE+x+1
-        top = flat[candidates-SIDE]
-        surrounded = ((top == flat[candidates+SIDE]) & (top == flat[candidates-1]) &
+        candidates = (y+1)*self.w+x+1
+        top = flat[candidates-self.w]
+        surrounded = ((top == flat[candidates+self.w]) & (top == flat[candidates-1]) &
                       (top == flat[candidates+1]))
         ids = candidates[self.interior[src[candidates]] | (surrounded & self.tips[src[candidates]])]
         if len(ids):
             # Use a repeated neighboring material if one exists.
-            left,up,right,down = ids-1,ids-SIDE,ids+1,ids+SIDE
+            left,up,right,down = ids-1,ids-self.w,ids+1,ids+self.w
             a,b,c,d = flat[left],flat[up],flat[right],flat[down]
             choice = np.where((a==b)|(a==c)|(a==d),left,
                          np.where((b==c)|(b==d),up,np.where(c==d,right,ids)))
             src[ids] = src[choice]
         return src
 
-    def frame(self, number):
-        """Return the exact palette indices displayed and written to the GIF."""
-        i = 0 if self.fixed else number % NFRAMES
+    def frame(self,number):
+        i=0 if self.fixed else number%NFRAMES
         if i not in self.frames:
-            src = self.grid if self.fixed else self.source_map(i)
-            self.frames[i] = self.inks.ravel()[src + self.phase].reshape(SIDE,SIDE)
+            if self.fixed:
+                result=self.indices
+            else:
+                src=self.source_map(i)
+                dest=self.grid
+                # Prefer the existing ink at the same paper coordinate where
+                # the fill is unchanged. Only compute newly covered pixels.
+                same=(self.materials[src]==self.materials)
+                result=self.indices.copy()
+                moved=dest[~same]
+                mapped=src[moved]
+                result[moved]=self.indices[mapped]
+                marks=self.codes[mapped]
+                old=(marks!=0)&(marks<CUSTOM)
+                if old.any():
+                    a,b=mapped[old],moved[old]
+                    def parity(addr):
+                        return 2*((addr//self.w)&1)+((addr%self.w)&1)
+                    masks=marks[old]>>24
+                    switch=(((masks>>parity(a))^(masks>>parity(b)))&1)!=0
+                    other=(self.rgb[a[switch]]^marks[old][switch])&0xffffff
+                    unique,rev=np.unique(other,return_inverse=True)
+                    ids=np.array([self.color_id(c) for c in unique],dtype=np.uint8)
+                    result[b[switch]]=ids[rev.ravel()]
+                custom=marks>=CUSTOM
+                for code in np.unique(marks[custom]):
+                    spec=self.programs[int(code)-CUSTOM]
+                    target=moved[marks==code]
+                    x,y=(target%self.w).astype(np.int64),(target//self.w).astype(np.int64)
+                    result[target]=np.where(foreground(spec,x,y),self.color_id(spec[1]),
+                                            self.color_id(spec[2]))
+            if len(self.frames)>=max(1,48000000//self.n):
+                self.frames.pop(next(iter(self.frames)))
+            self.frames[i]=result.reshape(self.h,self.w)
         return self.frames[i]
 
-    def preview(self, number):
-        pixels = self.frame(number)
-        image = QImage(pixels.data, SIDE, SIDE, SIDE, QImage.Format_Indexed8).copy()
+    def preview(self,number):
+        pixels=self.frame(number)
+        image=QImage(pixels.data,self.w,self.h,self.w,QImage.Format_Indexed8).copy()
         image.setColorTable(self.table)
         return image
 
-    def encode(self):
-        # All images share a palette. Collapse repeats explicitly to keep the
-        # full four seconds even on older Pillow versions or a static picture.
-        images, durations = [], []
-        colors = self.palette.tobytes()
-        previous = None
-        for i in range(NFRAMES):
-            indices = self.frame(i).tobytes()
-            if previous == indices:
-                durations[-1] += FRAME_MS
-            else:
-                frame = Image.frombytes('P',(SIDE,SIDE),indices)
-                frame.putpalette(colors)
-                images.append(frame)
-                durations.append(FRAME_MS)
-            previous = indices
-        data = io.BytesIO()
-        images[0].save(data,format='GIF',save_all=True,append_images=images[1:],loop=0,
-                       duration=durations if len(durations)>1 else durations[0],
-                       optimize=False,disposal=1)
-        return data.getvalue()
+    def _gif_parts(self,progress=None):
+        # Write one palette and stream individual compressed frames. This
+        # bounds export memory even when the entire loop will not fit in RAM.
+        palette=self.palette.tobytes().ljust(768,b'\0')
+        count=1 if self.fixed else NFRAMES
+        for i in range(count):
+            if progress is not None and not progress(i):
+                raise InterruptedError()
+            frame=Image.frombytes('P',(self.w,self.h),self.frame(i).tobytes())
+            frame.putpalette(palette)
+            buf=io.BytesIO()
+            frame.save(buf,format='GIF',optimize=False)
+            encoded=buf.getvalue()
+            header=13+(3*(2<<(encoded[10]&7)) if encoded[10]&128 else 0)
+            if encoded[header:header+1]!=b',' or encoded[-1:]!=b';':
+                raise OSError('Unexpected single-frame GIF encoding.')
+            if i==0:
+                yield b'GIF89a'+encoded[6:header]+b'!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00'
+            delay=(FRAME_MS*NFRAMES//count)//10
+            yield b'!\xf9\x04\x04'+delay.to_bytes(2,'little')+b'\x00\x00'
+            yield encoded[header:-1]
+        yield b';'
 
-    def save(self, path):
-        data = self.encode()
-        output = QSaveFile(str(path))
+    def encode(self):
+        return b''.join(self._gif_parts())
+
+    def save(self,path,progress=None):
+        output=QSaveFile(str(path))
         if not output.open(QIODevice.WriteOnly):
             raise OSError(output.errorString())
-        if output.write(data) != len(data):
+        try:
+            for data in self._gif_parts(progress):
+                if output.write(data)!=len(data):
+                    raise OSError(output.errorString())
+        except Exception:
             output.cancelWriting()
-            raise OSError(output.errorString())
+            raise
         if not output.commit():
             raise OSError(output.errorString())
 
@@ -751,6 +1078,35 @@ def glyph(name, color=INK, size=20):
         line((3,13),(19,13))
         p.setBrush(paint)
         p.drawEllipse(QRectF(18.3,17.3,2.8,3.2))
+    elif name in ('Gradient','Linear'):
+        for xx in range(5):
+            for yy in range(5):
+                if xx==0 or (xx==1 and yy!=3) or (xx==2 and yy%2==0) or (xx==3 and yy in (1,3)) or (xx==4 and yy==2):
+                    p.fillRect(2+xx*4,2+yy*4,3,3,paint)
+    elif name=='Radial':
+        for n in (3,8):
+            p.drawEllipse(QPoint(12,12),n,n)
+    elif name=='Pattern':
+        for y in (4,12,20):
+            for x in (4,12,20):
+                if (x+y)%16:
+                    line((x-2,y),(x+2,y))
+                    line((x,y-2),(x,y+2))
+                else:
+                    p.fillRect(x-1,y-1,2,2,paint)
+    elif name=='moon':
+        path=QPainterPath(QPointF(20,15))
+        path.cubicTo(14,18,6,10,10,3)
+        path.cubicTo(-3,7,4,25,16,20)
+        path.cubicTo(18,19,20,17,20,15)
+        p.drawPath(path)
+        line((17,3),(17,9))
+        line((14,6),(20,6))
+    elif name=='sun':
+        p.drawEllipse(QPoint(12,12),5,5)
+        for k in range(8):
+            ang=k*math.pi/4
+            line(*[(12+round(r*math.cos(ang)),12+round(r*math.sin(ang))) for r in (8,10)])
     elif name == 'Dither':
         p.setRenderHint(QPainter.Antialiasing, False)
         for yy in range(4):
@@ -845,244 +1201,409 @@ def glyph(name, color=INK, size=20):
     return pm
 
 
-class Canvas(QWidget):
-    """A pan/zoom view. Pointer coordinates are converted to document pixels once."""
-    changed = pyqtSignal()
-    picked = pyqtSignal(str, int)
-    coords = pyqtSignal(str)
-    zoomed = pyqtSignal(int)
+def pixels_between(a,b):
+    """Every next pen center on a line, omitting the already drawn start."""
+    x,y=a
+    ex,ey=b
+    dx,dy=abs(ex-x),-abs(ey-y)
+    sx,sy=(1 if x<ex else -1),(1 if y<ey else -1)
+    err=dx+dy
+    while (x,y)!=(ex,ey):
+        twice=2*err
+        if twice>=dy:
+            err+=dy
+            x+=sx
+        if twice<=dx:
+            err+=dx
+            y+=sy
+        yield x,y
 
-    def __init__(self):
+
+class Stroke:
+    """Sample by distance rather than event time, even during a fast drag."""
+    def __init__(self,point,ink,size,wiggle,perfect):
+        self.raw=self.target=point
+        self.ink,self.width=ink,size
+        self.amount,self.perfect=wiggle,perfect
+        self.distance=0
+        self.phase=random.random()*math.tau if wiggle else 0
+        self.prev=self.pending=None
+
+    def offset(self,p):
+        x,y=p
+        t=self.distance/(4+self.amount*.8)
+        s=self.phase
+        a=min(self.distance*.38,self.amount)
+        return (x+round(a*(.72*math.sin(t+s)+.28*math.cos(2.41*t-s))),
+                y+round(a*(.74*math.sin(1.23*t-s)+.26*math.cos(2.88*t+s))))
+
+    def advance(self,end):
+        for pt in pixels_between(self.raw,end):
+            self.distance+=math.hypot(pt[0]-self.raw[0],pt[1]-self.raw[1])
+            self.raw=pt
+            target=self.offset(pt) if self.amount else pt
+            yield from pixels_between(self.target,target)
+            self.target=target
+
+    def apply(self,image,tags,end=None,finish=False):
+        # Delay one point so an elbow can be removed without erasing
+        # pre-existing paint beneath the stroke, even on self-intersections.
+        painter,mask=QPainter(image),QPainter(tags)
+        mask.setCompositionMode(QPainter.CompositionMode_Source)
+        ink=QColor(self.ink)
+        n=self.width
+        def stamp(pt):
+            x,y=pt[0]-n//2,pt[1]-n//2
+            painter.fillRect(x,y,n,n,ink)
+            mask.fillRect(x,y,n,n,Qt.transparent)
+        if end is None and not finish:
+            stamp(self.raw)
+            self.prev=self.raw
+        if end is not None:
+            for pt in self.advance(end):
+                if not self.perfect:
+                    stamp(pt)
+                else:
+                    if self.pending is not None:
+                        ax,ay=self.prev
+                        bx,by=self.pending
+                        cx,cy=pt
+                        corner=(abs(cx-ax)==abs(cy-ay)==1 and
+                                abs(bx-ax)+abs(by-ay)==1 and abs(cx-bx)+abs(cy-by)==1)
+                        if not corner:
+                            stamp(self.pending)
+                            self.prev=self.pending
+                    self.pending=pt
+        if finish and self.pending is not None:
+            stamp(self.pending)
+            self.pending=None
+        painter.end()
+        mask.end()
+
+
+class Canvas(QWidget):
+    changed=pyqtSignal()
+    picked=pyqtSignal(str,int)
+    coords=pyqtSignal(str)
+    zoomed=pyqtSignal(float)
+
+    def __init__(self,w=SIDE,h=SIDE):
         super().__init__()
-        self.setMinimumSize(436, 424)
+        self.setMinimumSize(424,390)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.ClickFocus)
-        self.setAccessibleName('Drawing canvas, 400 by 400 pixels')
-        self.image = blank()
-        self.tags = plain_tags()
+        self.setAccessibleName('Drawing canvas')
+        self.image=blank(w,h)
+        self.tags=plain_tags(w,h)
         self.mark_saved()
-        self.undo_items, self.redo_items = [], []
-        self.zoom = 1
-        self.offset = QPoint()
-        self.tool, self.size_px, self.density = 'Pen', 1, 2
-        self.colors = ['#000000', '#ffffff']
-        self.cursor_pos = self.pan_start = self.previous = None
-        self.space = False
-        self.before = None
-        self.stroke_button = self.pan_button = None
-        self.pattern = QPixmap(16,16)
-        self.pattern.fill(QColor('#e9e7f1'))
-        p = QPainter(self.pattern)
-        p.fillRect(7,7,2,2,QColor('#dbd8e7'))
+        self.undo_items,self.redo_items=[],[]
+        self.zoom=1
+        self.offset=QPoint()
+        self.tool,self.size_px,self.density='Pen',1,2
+        self.cell,self.levels=1,33
+        self.gradient_mode='Linear'
+        self.texture=PATTERNS[0]
+        self.wobble=0
+        self.perfect=False
+        self.colors=['#000000','#ffffff']
+        self.cursor_pos=self.pan_start=self.previous=None
+        self.space=False
+        self.before=self.pen=self.drag=None
+        self.stroke_button=self.pan_button=None
+        self.small_key=self.small_image=None
+        self.update_matte()
+
+    def update_matte(self):
+        self.pattern=QPixmap(16,16)
+        self.pattern.fill(QColor(MATTE))
+        p=QPainter(self.pattern)
+        p.fillRect(7,7,2,2,QColor(DOT))
         p.end()
+        self.update()
 
     def snapshot(self):
-        return QImage(self.image), QImage(self.tags)
+        return QImage(self.image),QImage(self.tags)
 
     def mark_saved(self):
-        self.saved, self.saved_tags = self.snapshot()
+        self.saved,self.saved_tags=self.snapshot()
 
     def dirty(self):
-        return self.image != self.saved or self.tags != self.saved_tags
+        return self.image!=self.saved or self.tags!=self.saved_tags
 
-    def replace(self, image, tags=None):
+    def replace(self,image,tags=None):
         self.finish()
-        self.image = image
-        self.tags = tags if tags is not None else guess_tags(image)
+        self.image=image
+        self.tags=tags if tags is not None else guess_tags(image)
         self.mark_saved()
         self.undo_items.clear()
         self.redo_items.clear()
-        self.offset = QPoint()
-        self.set_zoom(1)
+        self.fit()
         self.changed.emit()
         self.update()
 
-    def commit(self, before):
-        if before[0] != self.image or before[1] != self.tags:
+    def resize_artwork(self,w,h,anchor):
+        self.finish()
+        if (w,h)==(self.image.width(),self.image.height()):
+            return
+        before=self.snapshot()
+        self.image,self.tags=resize_art(self.image,self.tags,w,h,anchor)
+        self.commit(before)
+        self.fit()
+
+    def commit(self,before):
+        if before[0]!=self.image or before[1]!=self.tags:
             self.undo_items.append(before)
-            if len(self.undo_items) > HISTORY:
-                del self.undo_items[0]
             self.redo_items.clear()
+            # Limit the retained bitmap history for large canvases.
+            total=sum(im.byteCount()*2 for im,_ in self.undo_items)
+            while len(self.undo_items)>1 and (len(self.undo_items)>HISTORY or total>256*1024**2):
+                total-=self.undo_items.pop(0)[0].byteCount()*2
             self.changed.emit()
             self.update()
 
-    def finish(self, cancel=False):
+    def finish(self,cancel=False):
         if self.before is not None:
-            before, self.before = self.before, None
-            self.stroke_button = self.previous = None
-            if cancel:
-                self.image, self.tags = before
-                self.update()
+            before,self.before=self.before,None
+            self.stroke_button=None
+            if cancel or (self.drag and self.drag['start']==self.drag['end']):
+                self.image,self.tags=before
             else:
+                if self.drag:
+                    self.render_drag(False)
+                elif self.pen:
+                    self.pen.apply(self.image,self.tags,finish=True)
                 self.commit(before)
-        self.pan_start = self.pan_button = None
+            self.pen=self.drag=None
+            self.update()
+        self.pan_start=self.pan_button=None
         self.refresh_cursor()
 
-    def undo(self, redo=False):
+    def undo(self,redo=False):
         self.finish()
-        src, dst = ((self.redo_items, self.undo_items) if redo else
-                    (self.undo_items, self.redo_items))
+        src,dst=((self.redo_items,self.undo_items) if redo else
+                 (self.undo_items,self.redo_items))
         if src:
+            size=self.image.size()
             dst.append(self.snapshot())
-            self.image, self.tags = src.pop()
+            self.image,self.tags=src.pop()
+            if self.image.size()!=size:
+                self.fit()
             self.changed.emit()
             self.update()
 
+    def paper_size(self):
+        return QSize(max(1,round(self.image.width()*self.zoom)),
+                     max(1,round(self.image.height()*self.zoom)))
+
     def home(self):
-        return QPoint((self.width()-SIDE*self.zoom)//2,
-                      (self.height()-SIDE*self.zoom)//2)
+        box=self.paper_size()
+        return QPoint((self.width()-box.width())//2,(self.height()-box.height())//2)
 
     def origin(self):
-        return self.home() + self.offset
+        return self.home()+self.offset
 
-    def image_pos(self, pos):
-        rel = pos-self.origin()
-        return rel.x()//self.zoom, rel.y()//self.zoom
+    def image_pos(self,pos):
+        rel=pos-self.origin()
+        box=self.paper_size()
+        return (rel.x()*self.image.width()//box.width(),rel.y()*self.image.height()//box.height())
+
+    def screen_pos(self,point):
+        box=self.paper_size()
+        return self.origin()+QPoint(round((point[0]+.5)*box.width()/self.image.width()),
+                                    round((point[1]+.5)*box.height()/self.image.height()))
 
     def constrain(self):
-        def limit(v, span):
-            max_move = max(0, (self.zoom*SIDE - span)//2 + 16)
-            return min(max(v, -max_move), max_move)
-        self.offset = QPoint(limit(self.offset.x(), self.width()),
-                             limit(self.offset.y(), self.height()))
+        def limit(v,span,canvas):
+            excess=max(0,(canvas-span)//2+16)
+            return min(max(v,-excess),excess)
+        box=self.paper_size()
+        self.offset=QPoint(limit(self.offset.x(),self.width(),box.width()),
+                           limit(self.offset.y(),self.height(),box.height()))
 
-    def resizeEvent(self, event):
+    def resizeEvent(self,event):
         self.constrain()
         self.refresh_cursor()
 
-    def set_zoom(self, value, anchor=None):
+    def fit(self):
+        self.offset=QPoint()
+        scale=min((max(1,self.width()-32))/self.image.width(),
+                  (max(1,self.height()-32))/self.image.height(),1)
+        self.set_zoom(scale)
+        self.offset=QPoint()
+        self.refresh_cursor()
+        self.update()
+
+    def set_zoom(self,value,anchor=None):
         if self.before is not None or self.pan_start is not None:
             return
         if anchor is None:
-            anchor = self.rect().center()
-        old = self.zoom
-        rel = anchor - self.origin()
-        self.zoom = value
-        self.offset = anchor - self.home() - QPoint(
-            round(rel.x()*value/old), round(rel.y()*value/old))
+            anchor=self.rect().center()
+        old=self.zoom
+        rel=anchor-self.origin()
+        self.zoom=value
+        self.offset=anchor-self.home()-QPoint(round(rel.x()*value/old),round(rel.y()*value/old))
         self.constrain()
         self.zoomed.emit(self.zoom)
         self.refresh_cursor()
         self.update()
 
-    def step(self, delta, anchor=None):
-        idx = ZOOMS.index(self.zoom)
-        self.set_zoom(ZOOMS[max(0, min(len(ZOOMS)-1, idx+delta))], anchor)
+    def step(self,delta,anchor=None):
+        if delta>0:
+            value=next((z for z in ZOOMS if z>self.zoom+1e-6),ZOOMS[-1])
+        else:
+            value=next((z for z in reversed(ZOOMS) if z<self.zoom-1e-6),self.zoom)
+        self.set_zoom(value,anchor)
 
-    def wheelEvent(self, event):
-        dy = event.angleDelta().y()
+    def wheelEvent(self,event):
+        dy=event.angleDelta().y()
         if dy:
-            self.step(1 if dy > 0 else -1, event.pos())
+            self.step(1 if dy>0 else -1,event.pos())
         event.accept()
 
     def refresh_cursor(self):
-        inside = False
-        coord_text = '— , —'
+        inside=False
+        coord_text='— , —'
         if self.cursor_pos is not None:
-            x, y = self.image_pos(self.cursor_pos)
-            inside = 0 <= x < SIDE and 0 <= y < SIDE
+            x,y=self.image_pos(self.cursor_pos)
+            inside=self.image.valid(x,y)
             if inside:
-                coord_text = f'{x}, {y}'
+                coord_text=f'{x}, {y}'
         if self.pan_start is not None:
-            cursor = Qt.ClosedHandCursor
+            cursor=Qt.ClosedHandCursor
         elif self.space:
-            cursor = Qt.OpenHandCursor
+            cursor=Qt.OpenHandCursor
         elif inside or self.before is not None:
-            cursor = Qt.CrossCursor
+            cursor=Qt.CrossCursor
         else:
-            cursor = Qt.ArrowCursor
-        if self.cursor().shape() != cursor:
+            cursor=Qt.ArrowCursor
+        if self.cursor().shape()!=cursor:
             self.setCursor(cursor)
         self.coords.emit(coord_text)
 
-    def mousePressEvent(self, event):
-        button = event.button()
+    def mousePressEvent(self,event):
+        button=event.button()
         if self.before is not None or self.pan_start is not None:
             return
-        self.cursor_pos = event.pos()
-        if button == Qt.MiddleButton or self.space:
-            self.pan_start = event.pos() - self.offset
-            self.pan_button = button
+        self.cursor_pos=event.pos()
+        if button==Qt.MiddleButton or self.space:
+            self.pan_start=event.pos()-self.offset
+            self.pan_button=button
             self.refresh_cursor()
             self.update()
             return
-        x, y = self.image_pos(event.pos())
-        if not (0 <= x < SIDE and 0 <= y < SIDE and button in (Qt.LeftButton, Qt.RightButton)):
+        x,y=self.image_pos(event.pos())
+        if not self.image.valid(x,y) or button not in (Qt.LeftButton,Qt.RightButton):
             return
-        which = int(button == Qt.RightButton or bool(event.modifiers() & Qt.ShiftModifier))
-        if self.tool == 'Pick' or event.modifiers() & Qt.ControlModifier:
-            self.picked.emit(self.image.pixelColor(x, y).name(), which)
-        elif self.tool in ('Fill','Dither'):
-            before = self.snapshot()
-            flood(self.image, x, y, self.colors[which],
-                  self.colors[1-which] if self.tool == 'Dither' else None,
-                  self.density, self.tags)
+        which=int(button==Qt.RightButton or bool(event.modifiers() & Qt.ShiftModifier))
+        a,b=self.colors[which],self.colors[1-which]
+        if self.tool=='Pick' or event.modifiers() & Qt.ControlModifier:
+            self.picked.emit(self.image.pixelColor(x,y).name(),which)
+        elif self.tool in ('Fill','Dither','Pattern'):
+            before=self.snapshot()
+            flood(self.image,x,y,a,b if self.tool!='Fill' else None,
+                  self.density,self.tags,self.cell,self.texture if self.tool=='Pattern' else 'Dither')
             self.commit(before)
         else:
-            self.before = self.snapshot()
-            self.previous = (x,y)
-            self.stroke_button = button
-            self.stroke_ink, self.stroke_size = self.colors[which], self.size_px
-            self.stroke((x,y))
+            self.before=self.snapshot()
+            self.stroke_button=button
+            if self.tool=='Gradient':
+                self.drag=dict(area=connected(self.image,x,y),start=(x,y),end=(x,y),
+                               mode=self.gradient_mode,inks=(a,b),cell=self.cell,levels=self.levels)
+            else:
+                self.pen=Stroke((x,y),a,self.size_px,self.wobble,self.perfect)
+                self.pen.apply(self.image,self.tags)
         self.refresh_cursor()
         self.update()
 
-    def stroke(self, point):
-        pen_line(self.image, self.previous, point, self.stroke_ink, self.stroke_size)
-        pen_line(self.tags, self.previous, point, Qt.transparent, self.stroke_size)
-        self.previous = point
+    def render_drag(self,preview=True):
+        data=self.drag
+        spec=describe(data['mode'],*data['inks'],data['cell'],data['levels'],
+                      data['start'],data['end'])
+        paint_region(self.image,self.tags,data['area'],spec,preview)
 
-    def extend(self, pos):
-        point = self.image_pos(pos)
-        if point != self.previous:
-            self.stroke(point)
+    def extend(self,pos):
+        point=self.image_pos(pos)
+        if self.drag:
+            if self.drag['end']!=point:
+                self.drag['end']=point
+                if point==self.drag['start']:
+                    self.image=QImage(self.before[0])
+                else:
+                    self.render_drag()
+        elif self.pen and self.pen.raw!=point:
+            self.pen.apply(self.image,self.tags,point)
 
-    def mouseMoveEvent(self, event):
-        self.cursor_pos = event.pos()
+    def mouseMoveEvent(self,event):
+        self.cursor_pos=event.pos()
         if self.pan_start is not None:
-            self.offset = event.pos()-self.pan_start
+            self.offset=event.pos()-self.pan_start
             self.constrain()
         elif self.before is not None:
             self.extend(event.pos())
         self.refresh_cursor()
         self.update()
 
-    def mouseReleaseEvent(self, event):
-        self.cursor_pos = event.pos() if self.rect().contains(event.pos()) else None
-        if self.before is not None and event.button() == self.stroke_button:
+    def mouseReleaseEvent(self,event):
+        self.cursor_pos=event.pos() if self.rect().contains(event.pos()) else None
+        if self.before is not None and event.button()==self.stroke_button:
             self.extend(event.pos())
             self.finish()
-        elif self.pan_start is not None and event.button() == self.pan_button:
+        elif self.pan_start is not None and event.button()==self.pan_button:
             self.finish()
         self.refresh_cursor()
         self.update()
 
-    def leaveEvent(self, event):
-        self.cursor_pos = None
+    def leaveEvent(self,event):
+        self.cursor_pos=None
         self.refresh_cursor()
         self.update()
 
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.drawTiledPixmap(self.rect(), self.pattern)
-        square = QRect(self.origin(), QSize(SIDE*self.zoom, SIDE*self.zoom))
-        p.fillRect(square.adjusted(-1,-1,1,1).translated(3,4), QColor('#d0ccdf'))
-        p.fillRect(square.adjusted(-1,-1,1,1), QColor('#a6a1b9'))
-        p.setRenderHint(QPainter.SmoothPixmapTransform, False)
-        p.drawImage(square, self.image)
-        if (self.cursor_pos is not None and self.tool == 'Pen' and
-                not self.space and self.pan_start is None):
-            x, y = self.image_pos(self.cursor_pos)
-            if 0 <= x < SIDE and 0 <= y < SIDE:
-                n = self.size_px if self.before is None else self.stroke_size
-                z = self.zoom
-                if n*z >= 4:
-                    tip = QRect(self.origin()+QPoint((x-n//2)*z,(y-n//2)*z),
-                                QSize(n*z, n*z))
-                    p.setClipRect(square)
-                    p.setPen(QPen(Qt.white, 1))
+    def paintEvent(self,event):
+        p=QPainter(self)
+        p.drawTiledPixmap(self.rect(),self.pattern)
+        square=QRect(self.origin(),self.paper_size())
+        p.fillRect(square.adjusted(-1,-1,1,1).translated(3,4),QColor(SHADOW))
+        p.fillRect(square.adjusted(-1,-1,1,1),QColor('#817b95' if DARK else '#a6a1b9'))
+        p.setRenderHint(QPainter.SmoothPixmapTransform,False)
+        # Average only the reduced preview. Sampling every other pixel at
+        # 50% would make a two-color checkerboard look like a solid fill.
+        if self.zoom<1:
+            key=(self.image.cacheKey(),square.width(),square.height())
+            if key!=self.small_key:
+                self.small_image=self.image.scaled(square.size(),Qt.IgnoreAspectRatio,Qt.SmoothTransformation)
+                self.small_key=key
+            p.drawImage(square,self.small_image)
+        else:
+            self.small_key=self.small_image=None
+            p.drawImage(square,self.image)
+        p.setClipRect(square)
+        if self.drag:
+            a,b=self.screen_pos(self.drag['start']),self.screen_pos(self.drag['end'])
+            for color,thickness in ((Qt.black,3),(Qt.white,1)):
+                p.setPen(QPen(color,thickness))
+                p.drawLine(a,b)
+                p.drawEllipse(a,4,4)
+                p.drawEllipse(b,4,4)
+                if self.drag['mode']=='Radial':
+                    r=round(math.hypot(a.x()-b.x(),a.y()-b.y()))
+                    p.drawEllipse(a,r,r)
+        if self.pen and self.pen.pending is not None:
+            x,y=self.pen.pending
+            n=self.pen.width
+            z=self.zoom
+            p.fillRect(QRectF(square.x()+(x-n//2)*z,square.y()+(y-n//2)*z,n*z,n*z),
+                       QColor(self.pen.ink))
+        if self.cursor_pos is not None and self.tool=='Pen' and not self.space and self.pan_start is None:
+            x,y=self.image_pos(self.cursor_pos)
+            if self.image.valid(x,y):
+                n=self.pen.width if self.pen else self.size_px
+                z=self.zoom
+                if n*z>=4:
+                    tip=QRect(self.origin()+QPoint(round((x-n//2)*z),round((y-n//2)*z)),
+                              QSize(round(n*z),round(n*z)))
+                    p.setPen(QPen(Qt.white,1))
                     p.drawRect(tip.adjusted(-2,-2,1,1))
-                    p.setPen(QPen(Qt.black, 1))
+                    p.setPen(QPen(Qt.black,1))
                     p.drawRect(tip.adjusted(-1,-1,0,0))
         p.end()
 
@@ -1109,6 +1630,7 @@ def label(text, name='label'):
 
 def symbol(name, size=18):
     img = label('')
+    img._symbol,img._glyph_size=name,size
     img.setPixmap(glyph(name, MUTED, size))
     return img
 
@@ -1125,6 +1647,7 @@ def divider(vertical=False):
 
 def button(icon, hint, action, text='', name='flat', width=34, height=34, size=19):
     result = QPushButton(text)
+    result._symbol=icon
     result.setObjectName(name)
     result.setFocusPolicy(Qt.TabFocus)
     if icon:
@@ -1145,26 +1668,26 @@ class ToolButton(QPushButton):
         self.tool = tool
         self.setToolTip(hint)
         self.setAccessibleName(tool)
-        self.setFixedSize(64, 62)
+        self.setFixedSize(86, 53)
         self.setCursor(Qt.PointingHandCursor)
         self.setCheckable(True)
         self.setFocusPolicy(Qt.TabFocus)
-        self.icons = [glyph(tool,c,24) for c in (INK,ACCENT)]
+        self.icons = [glyph(tool,c,21) for c in (INK,ACCENT)]
 
     def paintEvent(self,event):
         p = QPainter(self)
         on = self.isChecked()
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(QPen(QColor(ACCENT if on or self.hasFocus() else LINE), 1.5 if on else 1))
-        p.setBrush(QColor(LILAC if on else '#f1eef9' if self.underMouse() else '#ffffff'))
+        p.setBrush(QColor(LILAC if on else HOVER if self.underMouse() else BASE))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(1,1,-1,-1),7,7)
-        p.drawPixmap(20,9,self.icons[int(on)])
+        p.drawPixmap(33,6,self.icons[int(on)])
         p.setPen(QColor(ACCENT if on else INK))
         font = p.font()
         font.setPixelSize(13)
         font.setBold(True)
         p.setFont(font)
-        p.drawText(QRect(0,33,64,23),Qt.AlignCenter,self.tool)
+        p.drawText(QRect(0,27,86,21),Qt.AlignCenter,self.tool)
         p.end()
 
 
@@ -1186,8 +1709,8 @@ class InkButton(QPushButton):
     def paintEvent(self,event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(ACCENT if self.hasFocus() or self.underMouse() else '#c6c0d7'),1))
-        p.setBrush(QColor('#ffffff'))
+        p.setPen(QPen(QColor(ACCENT if self.hasFocus() or self.underMouse() else LINE),1))
+        p.setBrush(QColor(BASE))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(.5,.5,-.5,-.5),6,6)
         p.setPen(QPen(QColor(0,0,0,40),1))
         p.setBrush(QColor(self.color))
@@ -1268,8 +1791,8 @@ class PaletteView(QWidget):
                 if active != value:
                     continue
                 marker = QRectF(rect.x()+4+18*j, rect.y()+8, 16,16)
-                p.setBrush(QColor('#ffffff' if j==0 else INK))
-                p.setPen(QPen(QColor(INK if j==0 else '#ffffff'),1))
+                p.setBrush(QColor('#ffffff' if j==0 else '#2b273d'))
+                p.setPen(QPen(QColor('#2b273d' if j==0 else '#ffffff'),1))
                 p.drawEllipse(marker)
                 f = p.font()
                 f.setBold(True)
@@ -1304,7 +1827,7 @@ class SchemeBox(QComboBox):
         super().__init__()
         self.setFocusPolicy(Qt.TabFocus)
         self.setFixedSize(188,34)
-        self.setMaxVisibleItems(len(SCHEMES))
+        self.setMaxVisibleItems(12)
         self.setIconSize(QSize(35,14))
         self.setCursor(Qt.PointingHandCursor)
         self.setAccessibleName('Color scheme')
@@ -1324,8 +1847,8 @@ class SchemeBox(QComboBox):
     def paintEvent(self,event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setBrush(QColor('#ffffff'))
-        p.setPen(QPen(QColor(ACCENT if self.underMouse() or self.hasFocus() else '#cac5db'),1))
+        p.setBrush(QColor(BASE))
+        p.setPen(QPen(QColor(ACCENT if self.underMouse() or self.hasFocus() else LINE),1))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(.5,.5,-.5,-.5),5,5)
         p.drawPixmap(10,10,self.itemIcon(self.currentIndex()).pixmap(35,14))
         p.setPen(QColor(INK))
@@ -1352,7 +1875,7 @@ class MixButton(QPushButton):
     def paintEvent(self,event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setBrush(QColor(LILAC if self.isChecked() else '#ffffff'))
+        p.setBrush(QColor(LILAC if self.isChecked() else BASE))
         hot = self.isChecked() or self.underMouse() or self.hasFocus()
         p.setPen(QPen(QColor(ACCENT if hot else LINE),1.5 if hot else 1))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(1,1,-1,-1),5,5)
@@ -1415,6 +1938,278 @@ QToolTip { color: #ffffff; background: #322b4a; border: 0; padding: 5px; }
 '''
 
 
+def theme(dark):
+    global DARK,INK,MUTED,LINE,PAPER,ACCENT,LILAC,BASE,MATTE,DOT,SHADOW,HOVER
+    DARK=bool(dark)
+    if DARK:
+        INK,MUTED,LINE,PAPER='#f0edf9','#bbb5ce','#47415a','#252331'
+        ACCENT,LILAC,BASE='#c3acff','#423760','#302d40'
+        MATTE,DOT,SHADOW,HOVER='#181722','#2c293c','#0f0f18','#39334e'
+    else:
+        INK,MUTED,LINE,PAPER='#2b273d','#655f79','#d8d4e4','#fcfbff'
+        ACCENT,LILAC,BASE='#6544ce','#ede7ff','#ffffff'
+        MATTE,DOT,SHADOW,HOVER='#e9e7f1','#dbd8e7','#d0ccdf','#f1eef9'
+    app=QApplication.instance()
+    if app is not None:
+        palette=app.style().standardPalette()
+        for role,val in ((QPalette.Window,PAPER),(QPalette.Base,BASE),(QPalette.WindowText,INK),
+                         (QPalette.Text,INK),(QPalette.ButtonText,INK),(QPalette.Button,BASE),
+                         (QPalette.AlternateBase,HOVER),(QPalette.ToolTipText,INK),
+                         (QPalette.ToolTipBase,BASE),(QPalette.Highlight,'#7654dc'),
+                         (QPalette.HighlightedText,'#ffffff'),(QPalette.Link,ACCENT)):
+            palette.setColor(role,QColor(val))
+        for role in (QPalette.Text,QPalette.ButtonText,QPalette.WindowText):
+            palette.setColor(QPalette.Disabled,role,QColor(MUTED))
+        app.setPalette(palette)
+
+
+def stylesheet():
+    return STYLE+'''
+    QComboBox#choice, QSpinBox#dimension {
+        background: %s; border: 1px solid %s; border-radius: 5px;
+        padding: 4px 8px; color: %s;
+    }
+    QSpinBox#dimension:focus, QComboBox#choice:focus { border-color: %s; }
+    QComboBox QAbstractItemView { background: %s; color: %s;
+        selection-background-color: %s; selection-color: %s; }
+    QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget { background: %s; }
+    QWidget#paper, QWidget#bar, QWidget#sidebar, QWidget#status, QDialog#wiggleDialog {background: %s;}
+    QFrame#divider {background: %s;}
+    QWidget#stage, QLabel#movie {background: %s;}
+    QLabel#caption, QLabel#hint, QLabel#coordinates {color: %s;}
+    QPushButton#flat, QPushButton#outlined, QPushButton#zoom {color: %s;}
+    QPushButton#outlined, QSpinBox#size {background: %s; color: %s; border: 1px solid %s;}
+    QPushButton#flat:hover, QPushButton#outlined:hover, QPushButton#zoom:hover {
+        background: %s; border-color: %s;
+    }
+    QPushButton#outlined:checked, QPushButton#outlined:checked:hover, QPushButton#outlined:checked:focus {
+        background: %s; color: %s; border-color: %s;
+    }
+    QSlider::groove:horizontal {background: %s;}
+    QSlider::sub-page:horizontal {background: %s;}
+    QSlider::handle:horizontal {background: %s; border-color: %s;}
+    QSlider::handle:horizontal:hover {background: %s;}
+    QCheckBox {spacing: 7px;}
+    QCheckBox::indicator {width: 16px; height: 16px;}
+    QScrollBar:vertical {width: 10px; background: %s; margin: 0px;}
+    QScrollBar::handle:vertical {background: %s; border-radius: 4px; min-height: 32px;}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0px;}
+    ''' % (BASE,LINE,INK,ACCENT,BASE,INK,LILAC,ACCENT,PAPER,PAPER,LINE,MATTE,
+           MUTED,INK,BASE,INK,LINE,HOVER,ACCENT,LILAC,ACCENT,ACCENT,LINE,ACCENT,
+           ACCENT,ACCENT,MUTED,PAPER,LINE)
+
+
+def default_canvas(settings):
+    try:
+        w,h=[int(v) for v in settings.value('canvas','400x400',type=str).split('x')]
+        check_size(w,h)
+        return w,h
+    except (ValueError,TypeError,OverflowError):
+        return SIDE,SIDE
+
+
+class SizeDialog(QDialog):
+    PRESETS=((64,64),(128,128),(256,256),(400,400),(512,512),(640,480),(800,800),
+             (960,540),(1280,720),(1080,1080),(1080,1920),(1920,1080))
+    def __init__(self,editor,resizing=False):
+        super().__init__(editor)
+        self.setWindowTitle('Canvas size' if resizing else 'New drawing')
+        self.resizing=resizing
+        self.original=editor.canvas.image.size()
+        self.current=default_canvas(editor.settings)
+        w,h=(self.original.width(),self.original.height()) if resizing else self.current
+        box=column(12)
+        self.setLayout(box)
+        box.setContentsMargins(22,19,22,20)
+        title=row(9)
+        title.addWidget(symbol('bounds',21))
+        title.addWidget(label(self.windowTitle(),'movieTitle'))
+        title.addStretch()
+        box.addLayout(title)
+        self.presets=QComboBox()
+        self.presets.setObjectName('choice')
+        self.presets.setAccessibleName('Size presets')
+        self.presets.setFixedHeight(34)
+        self.presets.addItem('Custom size')
+        for pw,ph in self.PRESETS:
+            self.presets.addItem(f'{pw} × {ph} px')
+        box.addWidget(self.presets)
+        dims=row(10)
+        self.inputs=[]
+        for name,size in (('Width',w),('Height',h)):
+            group=column(5)
+            group.addWidget(label(name,'caption'))
+            field=QSpinBox()
+            field.setObjectName('dimension')
+            field.setAccessibleName(name)
+            field.setRange(1,1000000)
+            field.setButtonSymbols(QSpinBox.NoButtons)
+            field.setValue(size)
+            field.setSuffix(' px')
+            field.setFixedSize(142,36)
+            group.addWidget(field)
+            if self.inputs:
+                flip=button('swap','Swap width and height',self.flip)
+                dims.addWidget(flip,0,Qt.AlignBottom)
+            self.inputs.append(field)
+            dims.addLayout(group)
+        box.addLayout(dims)
+        self.anchors=QButtonGroup(self)
+        if resizing:
+            box.addWidget(divider())
+            r=row(18)
+            grid=QGridLayout()
+            grid.setSpacing(3)
+            for n,text in enumerate(('↖','↑','↗','←','•','→','↙','↓','↘')):
+                opt=button(None,('Top left','Top','Top right','Left','Center','Right',
+                                  'Bottom left','Bottom','Bottom right')[n],
+                           lambda:None,text,'outlined',32,30)
+                opt.setCheckable(True)
+                self.anchors.addButton(opt,n)
+                opt.setChecked(n==4)
+                grid.addWidget(opt,n//3,n%3)
+            r.addLayout(grid)
+            right=column(5)
+            right.addWidget(label('Keep artwork aligned to','field'))
+            self.tip=label('','hint')
+            self.tip.setFixedWidth(212)
+            self.tip.setWordWrap(True)
+            right.addWidget(self.tip)
+            r.addLayout(right)
+            box.addLayout(r)
+        box.addWidget(divider())
+        self.remember=QCheckBox('Remember this size as the default')
+        box.addWidget(self.remember)
+        box.addWidget(label('Current default   %d × %d px'%self.current,'hint'))
+        actions=row(6)
+        actions.addStretch()
+        actions.addWidget(button(None,'Cancel',self.reject,'Cancel','flat',83,36))
+        self.apply=button(None,'Apply size',self.accept,'Resize' if resizing else 'Create','save',103,36)
+        actions.addWidget(self.apply)
+        box.addLayout(actions)
+        for b in self.findChildren(QPushButton):
+            b.setAutoDefault(False)
+        self.apply.setDefault(True)
+        for field in self.inputs:
+            field.valueChanged.connect(self.update_hints)
+        self.presets.activated.connect(self.preset)
+        self.update_hints()
+        self.inputs[0].selectAll()
+        self.inputs[0].setFocus()
+        self.setFixedSize(self.sizeHint())
+
+    def dimensions(self):
+        return tuple(field.value() for field in self.inputs)
+
+    def flip(self):
+        w,h=self.dimensions()
+        self.inputs[0].setValue(h)
+        self.inputs[1].setValue(w)
+
+    def preset(self,index):
+        if index:
+            for field,n in zip(self.inputs,self.PRESETS[index-1]):
+                field.setValue(n)
+
+    def update_hints(self):
+        size=self.dimensions()
+        self.presets.setCurrentIndex(self.PRESETS.index(size)+1 if size in self.PRESETS else 0)
+        if self.resizing:
+            cropped=size[0]<self.original.width() or size[1]<self.original.height()
+            self.tip.setText('Anything outside the new edges will be cropped. Undo restores it.'
+                             if cropped else 'New space is filled with white. The drawing keeps its pixel size.')
+
+    def accept(self):
+        try:
+            check_size(*self.dimensions())
+        except ValueError as e:
+            QMessageBox.warning(self,'Canvas size',str(e))
+            return
+        super().accept()
+
+
+class HueStrip(QWidget):
+    """Quick hue changes. The color chips open the full HSV/RGB editor."""
+    def __init__(self,editor):
+        super().__init__()
+        self.editor=editor
+        self.setFixedSize(272,17)
+        self.setAccessibleName('Hue strip')
+        self.setToolTip('Drag to choose a hue. Right-drag for secondary. Click a color value for the full picker.')
+        self.setCursor(Qt.CrossCursor)
+        self.track=None
+
+    def paintEvent(self,event):
+        p=QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        brush=QLinearGradient(0,0,self.width(),0)
+        for i in range(13):
+            brush.setColorAt(i/12,QColor.fromHsv((i*30)%360,208,245))
+        p.setPen(Qt.NoPen)
+        p.setBrush(brush)
+        p.drawRoundedRect(QRectF(0,2,272,13),4,4)
+        for i,col in enumerate(self.editor.canvas.colors):
+            hue=QColor(col).hsvHue()
+            if hue>=0:
+                x=max(4,min(268,round(hue*271/359)))
+                p.setBrush(QColor(col))
+                p.setPen(QPen(Qt.black,3))
+                p.drawEllipse(QPoint(x,6+i*5),4,4)
+                p.setPen(QPen(Qt.white,1))
+                p.drawEllipse(QPoint(x,6+i*5),4,4)
+        p.end()
+
+    def choose(self,x):
+        if self.track is not None:
+            i,s,v=self.track
+            hue=round(max(0,min(271,x))*359/271)
+            self.editor.slots[i]=None
+            self.editor.canvas.colors[i]=QColor.fromHsv(hue,s,v).name()
+            self.editor.sync_colors()
+
+    def mousePressEvent(self,event):
+        if event.button() in (Qt.LeftButton,Qt.RightButton):
+            i=int(event.button()==Qt.RightButton or bool(event.modifiers()&Qt.ShiftModifier))
+            h,s,v,_=QColor(self.editor.canvas.colors[i]).getHsv()
+            if h<0 or not s or not v:
+                s,v=220,245
+            self.track=(i,s,v)
+            self.choose(event.x())
+
+    def mouseMoveEvent(self,event):
+        self.choose(event.x())
+
+    def mouseReleaseEvent(self,event):
+        self.choose(event.x())
+        self.track=None
+
+
+class PatternChip(QPushButton):
+    def __init__(self,name,canvas):
+        super().__init__()
+        self.kind,self.canvas=name,canvas
+        self.setFixedSize(64,28)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setCheckable(True)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setToolTip(name)
+        self.setAccessibleName(name)
+
+    def paintEvent(self,event):
+        p=QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        active=self.isChecked() or self.hasFocus() or self.underMouse()
+        p.setPen(QPen(QColor(ACCENT if active else LINE),2 if active else 1))
+        p.setBrush(QColor(LILAC if active else BASE))
+        p.drawRoundedRect(QRectF(1,1,62,26),4,4)
+        x,y=np.ogrid[:20,:56]
+        spec=describe(self.kind,*self.canvas.colors)
+        pixels=color_field(spec,y,x)|np.uint32(0xff000000)
+        tile=QImage(pixels.data,56,20,56*4,QImage.Format_RGB32)
+        p.drawImage(4,4,tile)
+        p.end()
+
+
 class WiggleDialog(QDialog):
     """A non-destructive view of the animation at its actual output resolution."""
     def __init__(self, editor):
@@ -1438,7 +2233,7 @@ class WiggleDialog(QDialog):
         stage_layout.setContentsMargins(18,18,18,14)
         stage.setLayout(stage_layout)
         self.picture = label('', 'movie')
-        self.picture.setFixedSize(SIDE+2,SIDE+2)
+        self.picture.setFixedSize(402,402)
         self.picture.setAlignment(Qt.AlignCenter)
         self.picture.setAccessibleName('Animated preview')
         stage_layout.addWidget(self.picture,0,Qt.AlignCenter)
@@ -1477,7 +2272,7 @@ class WiggleDialog(QDialog):
         title.addStretch()
         opts.addLayout(title)
         opts.addSpacing(8)
-        opts.addWidget(label('4-second loop   ·   400 × 400 px','hint'))
+        opts.addWidget(label(f'4 s loop  ·  {self.loop.w} × {self.loop.h} px','hint'))
         opts.addSpacing(18)
         opts.addWidget(divider())
         opts.addSpacing(18)
@@ -1567,7 +2362,12 @@ class WiggleDialog(QDialog):
 
     def show_frame(self, number):
         self.position = number % NFRAMES
-        self.picture.setPixmap(QPixmap.fromImage(self.loop.preview(self.position)))
+        frame=self.loop.preview(self.position)
+        scale=400/max(frame.width(),frame.height())
+        if scale!=1:
+            frame=frame.scaled(max(1,round(frame.width()*scale)),max(1,round(frame.height()*scale)),
+                               Qt.IgnoreAspectRatio,Qt.SmoothTransformation if scale<1 else Qt.FastTransformation)
+        self.picture.setPixmap(QPixmap.fromImage(frame))
         self.timeline.blockSignals(True)
         self.timeline.setValue(self.position)
         self.timeline.blockSignals(False)
@@ -1622,11 +2422,18 @@ class WiggleDialog(QDialog):
                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
                     if choice != QMessageBox.Yes:
                         return
-            QApplication.setOverrideCursor(Qt.WaitCursor)
+            progress=QProgressDialog('Saving GIF…','Cancel',0,NFRAMES,self)
+            progress.setWindowModality(Qt.WindowModal)
+            progress.setMinimumDuration(350)
+            def update(n):
+                progress.setValue(n)
+                return not progress.wasCanceled()
             try:
-                self.loop.save(path)
+                self.loop.save(path,update)
+            except InterruptedError:
+                return
             finally:
-                QApplication.restoreOverrideCursor()
+                progress.close()
             self.editor.last_dir = str(Path(path).parent)
             running = False
             self.accept()
@@ -1648,13 +2455,15 @@ class Dotmoth(QMainWindow):
         self.last_dir = QStandardPaths.writableLocation(QStandardPaths.PicturesLocation)
         if not self.last_dir or not Path(self.last_dir).is_dir():
             self.last_dir = str(Path.home())
-        self.canvas = Canvas()
+        self.settings=QSettings('dotmoth','dotmoth')
+        theme(self.settings.value('dark',False,type=bool))
+        self.canvas = Canvas(*default_canvas(self.settings))
         self.scheme_index = 0
         self.motion = (3,0,103)
         self.slots = [0, 18]
         self.previous_tool = 'Pen'
         self.setWindowIcon(QIcon(pixels(MOTH,MOTH_INK,6)))
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(stylesheet())
         paper = QWidget()
         paper.setObjectName('paper')
         self.setCentralWidget(paper)
@@ -1673,7 +2482,14 @@ class Dotmoth(QMainWindow):
         rule.setObjectName('divider')
         rule.setFixedWidth(1)
         body.addWidget(rule)
-        body.addWidget(self.sidebar())
+        self.side_scroll=QScrollArea()
+        self.side_scroll.setObjectName('sidebarScroll')
+        self.side_scroll.setWidgetResizable(True)
+        self.side_scroll.setFixedWidth(322)
+        self.side_scroll.setFrameShape(QFrame.NoFrame)
+        self.side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.side_scroll.setWidget(self.sidebar())
+        body.addWidget(self.side_scroll)
         self.canvas.changed.connect(self.modified)
         self.canvas.coords.connect(self.position.setText)
         self.canvas.picked.connect(self.sample)
@@ -1684,7 +2500,8 @@ class Dotmoth(QMainWindow):
         self.modified()
         self.zoom_label(1)
         screen = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(876,screen.width()-12), min(678,screen.height()-36))
+        self.resize(min(966,screen.width()-12), min(806,screen.height()-36))
+        QTimer.singleShot(0,self.canvas.fit)
         self.canvas.setFocus()
         QApplication.instance().installEventFilter(self)
 
@@ -1698,6 +2515,7 @@ class Dotmoth(QMainWindow):
         icon = label('')
         icon.setPixmap(pixels(MOTH,MOTH_INK,2))
         title = label('')
+        self.brand=title
         title.setPixmap(wordmark())
         head.addWidget(icon)
         head.addSpacing(3)
@@ -1706,7 +2524,7 @@ class Dotmoth(QMainWindow):
         head.addWidget(divider(True))
         head.addSpacing(6)
         self.new_btn = button('new','New drawing  ·  Ctrl+N',self.new,'New',width=72)
-        self.open_btn = button('open','Open a 400 × 400 PNG  ·  Ctrl+O',self.open_dialog,'Open',width=80)
+        self.open_btn = button('open','Open a PNG  ·  Ctrl+O',self.open_dialog,'Open',width=80)
         head.addWidget(self.new_btn)
         head.addWidget(self.open_btn)
         head.addSpacing(4)
@@ -1717,6 +2535,9 @@ class Dotmoth(QMainWindow):
         head.addWidget(self.back)
         head.addWidget(self.forward)
         head.addStretch()
+        self.theme_btn=button('sun' if DARK else 'moon','Use light mode' if DARK else 'Use dark mode',
+                              lambda:self.use_theme(not DARK),size=21)
+        head.addWidget(self.theme_btn)
         self.help_btn = button('help','Controls and shortcuts  ·  F1',self.help,size=21)
         head.addWidget(self.help_btn)
         head.addSpacing(5)
@@ -1732,8 +2553,8 @@ class Dotmoth(QMainWindow):
 
     def compact_header(self,width):
         for b,txt,wide in ((self.new_btn,'New',72),(self.open_btn,'Open',80)):
-            b.setText('' if width < 826 else txt)
-            b.setFixedWidth(34 if width < 826 else wide)
+            b.setText('' if width < 864 else txt)
+            b.setFixedWidth(34 if width < 864 else wide)
 
     def wiggle(self):
         self.canvas.finish()
@@ -1752,16 +2573,15 @@ class Dotmoth(QMainWindow):
         line = row(3)
         line.setContentsMargins(17,0,12,0)
         bar.setLayout(line)
-        line.addWidget(symbol('bounds',17))
-        line.addSpacing(4)
-        line.addWidget(label('400 × 400 px','caption'))
-        line.addSpacing(12)
+        self.resize_btn=button('bounds','Resize canvas  ·  Ctrl+Alt+C',self.canvas_size,'',name='outlined',width=149,height=30,size=17)
+        line.addWidget(self.resize_btn)
+        line.addSpacing(3)
         line.addWidget(divider(True))
-        line.addSpacing(12)
+        line.addSpacing(3)
         line.addWidget(symbol('cross',17))
         line.addSpacing(4)
         self.position = label('— , —','coordinates')
-        self.position.setMinimumWidth(72)
+        self.position.setMinimumWidth(57)
         line.addWidget(self.position)
         line.addSpacing(6)
         self.pan_hint = label('Space + drag to pan','hint')
@@ -1779,10 +2599,13 @@ class Dotmoth(QMainWindow):
         return bar
 
     def zoom_label(self, scale):
-        self.factor.setText(f'{scale*100}%')
+        self.factor.setText(f'{scale*100:.0f}%' if scale>=.1 else f'{scale*100:.2g}%')
         self.minus.setEnabled(scale > ZOOMS[0])
         self.plus.setEnabled(scale < ZOOMS[-1])
-        self.pan_hint.setText('Space + drag to pan' if scale > 1 and self.width() >= 852 else '')
+        hint='Space + drag to pan' if scale>1 else '1 for actual pixels' if scale<1 else ''
+        if self.canvas.tool=='Gradient':
+            hint='Drag from the center' if self.canvas.gradient_mode=='Radial' else 'Drag to set the fade'
+        self.pan_hint.setText(hint if self.width()>=932 else '')
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1802,21 +2625,20 @@ class Dotmoth(QMainWindow):
             col.addSpacerItem(QSpacerItem(0, height-3, QSizePolicy.Minimum, QSizePolicy.Preferred))
         gap(13)
         panel.setLayout(col)
-        tool_row = row()
+        tools_grid=QGridLayout()
+        tools_grid.setSpacing(6)
         self.buttons = {}
         self.tools = QButtonGroup(self)
-        tips = ('Solid square pen  ·  P', 'Solid flood fill  ·  F',
-                'Two-color dither fill  ·  D', 'Pick a canvas color  ·  I')
+        tips = ('Hard square pen  ·  P','Solid flood fill  ·  F','Pick a canvas color  ·  I',
+                'Two-color dither  ·  D','Click and drag a dithered gradient  ·  G','Pattern fill  ·  T')
         for index, tool in enumerate(TOOLS):
             b = ToolButton(tool, tips[index])
             self.buttons[tool] = b
             self.tools.addButton(b,index)
             b.clicked.connect(lambda checked, t=tool: self.select_tool(t))
-            if index:
-                tool_row.addStretch()
-            tool_row.addWidget(b)
-        col.addLayout(tool_row)
-        gap(12)
+            tools_grid.addWidget(b,index//3,index%3)
+        col.addLayout(tools_grid)
+        gap(11)
         col.addWidget(self.tool_options())
         gap(16)
         col.addWidget(divider())
@@ -1841,7 +2663,10 @@ class Dotmoth(QMainWindow):
             group.addWidget(ink)
             pair.addLayout(group)
         col.addLayout(pair)
-        gap(18)
+        gap(8)
+        self.hue=HueStrip(self)
+        col.addWidget(self.hue)
+        gap(11)
         col.addWidget(divider())
         gap(16)
         palette_head = row()
@@ -1884,51 +2709,171 @@ class Dotmoth(QMainWindow):
         col.addStretch()
         return panel
 
+    def setting(self,title,lo,hi,value,action,unit=' px',off=False):
+        line=row(8)
+        caption=label(title,'field')
+        caption.setFixedWidth(75)
+        line.addWidget(caption)
+        slider=QSlider(Qt.Horizontal)
+        slider.setRange(lo,hi)
+        slider.setValue(value)
+        slider.setFocusPolicy(Qt.TabFocus)
+        slider.setAccessibleName(title)
+        number=QSpinBox()
+        number.setObjectName('size')
+        number.setFixedSize(59,28)
+        number.setButtonSymbols(QSpinBox.NoButtons)
+        number.setSuffix(unit)
+        number.setAlignment(Qt.AlignCenter)
+        number.setRange(lo,hi)
+        number.setValue(value)
+        number.setAccessibleName(title)
+        number.setKeyboardTracking(False)
+        if off:
+            number.setSpecialValueText('Off')
+        slider.valueChanged.connect(number.setValue)
+        number.valueChanged.connect(slider.setValue)
+        slider.valueChanged.connect(action)
+        number.lineEdit().returnPressed.connect(self.canvas.setFocus)
+        line.addWidget(slider,1)
+        line.addWidget(number)
+        return line,slider,number
+
     def tool_options(self):
-        options = QStackedWidget()
-        options.setFixedSize(272,36)
-        pen = QWidget()
-        line = row(11)
-        pen.setLayout(line)
-        line.addWidget(label('Pen size','field'))
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(1,32)
-        self.slider.setFocusPolicy(Qt.TabFocus)
-        self.slider.setAccessibleName('Pen size in pixels')
-        self.slider.setToolTip('Square pen width  ·  [ or ]')
-        self.spin = QSpinBox()
-        self.spin.setObjectName('size')
-        self.spin.setFixedSize(57,32)
-        self.spin.setButtonSymbols(QSpinBox.NoButtons)
-        self.spin.setSuffix(' px')
-        self.spin.setAlignment(Qt.AlignCenter)
-        self.spin.setRange(1,32)
-        self.spin.setAccessibleName('Pen size in pixels')
-        self.spin.setKeyboardTracking(False)
-        self.spin.lineEdit().returnPressed.connect(self.canvas.setFocus)
-        self.spin.valueChanged.connect(self.slider.setValue)
-        self.slider.valueChanged.connect(self.spin.setValue)
-        self.slider.valueChanged.connect(self.set_size)
-        line.addWidget(self.slider,1)
-        line.addWidget(self.spin)
-        options.addWidget(pen)
-        options.addWidget(label('Fill a connected area with one color.','hint'))
-        mix = QWidget()
-        mix_row = row()
-        mix.setLayout(mix_row)
-        self.mix_buttons = QButtonGroup(self)
-        for n in range(1,4):
-            b = MixButton(n, self.canvas)
-            self.mix_buttons.addButton(b,n)
-            b.setChecked(n == 2)
-            b.clicked.connect(lambda checked, amount=n: self.set_mix(amount))
-            if n > 1:
-                mix_row.addStretch()
-            mix_row.addWidget(b)
-        options.addWidget(mix)
-        options.addWidget(label('Click a canvas pixel to sample its color.','hint'))
-        self.options = options
+        options=QStackedWidget()
+        options.setFixedSize(272,100)
+        self.options=options
+        self.cell_sliders=[]
+        self.buttons_pattern=QButtonGroup(self)
+        self.mix_buttons=QButtonGroup(self)
+        self.gradient_buttons=QButtonGroup(self)
+        for tool in TOOLS:
+            page=QWidget()
+            box=column(5)
+            page.setLayout(box)
+            options.addWidget(page)
+            if tool=='Pen':
+                line,self.slider,self.spin=self.setting('Pen size',1,32,1,self.set_size)
+                self.slider.setToolTip('Square pen width  ·  [ or ]')
+                box.addLayout(line)
+                line,self.wiggle_slider,self.wiggle_spin=self.setting(
+                    'Wiggle',0,12,0,lambda n:setattr(self.canvas,'wobble',n),off=True)
+                self.wiggle_slider.setToolTip('Add a wavy edge to your pen strokes. Set to zero for a steady line.')
+                box.addLayout(line)
+                self.pixel_perfect=QCheckBox('Pixel perfect')
+                self.pixel_perfect.setToolTip('Remove the extra corner pixel when a stroke turns diagonally.')
+                self.pixel_perfect.toggled.connect(lambda value:setattr(self.canvas,'perfect',value))
+                box.addWidget(self.pixel_perfect)
+            if tool in ('Fill','Pick'):
+                a=label('Solid fill' if tool=='Fill' else 'Eyedropper','field')
+                box.addWidget(a)
+                b=label('Click to fill a connected area. Right-click for the secondary color.'
+                        if tool=='Fill' else 'Click a pixel to sample it. You’ll return to the previous tool.','hint')
+                b.setWordWrap(True)
+                box.addWidget(b)
+            if tool=='Dither':
+                choices=row(7)
+                for n in range(1,4):
+                    b=MixButton(n,self.canvas)
+                    self.mix_buttons.addButton(b,n)
+                    b.setChecked(n==2)
+                    b.clicked.connect(lambda checked,amount=n:self.set_mix(amount))
+                    choices.addWidget(b)
+                box.addLayout(choices)
+            if tool=='Gradient':
+                choices=row(8)
+                for n,key in enumerate(('Linear','Radial')):
+                    b=button(key,'Drag from the first ink to the second',
+                             lambda k=key:self.change_gradient(k),
+                             key,'outlined',132,30,18)
+                    b.setCheckable(True)
+                    self.gradient_buttons.addButton(b,n)
+                    b.setChecked(n==0)
+                    choices.addWidget(b)
+                box.addLayout(choices)
+            if tool=='Pattern':
+                for i in range(2):
+                    choices=row()
+                    for j in range(4):
+                        n=i*4+j
+                        b=PatternChip(PATTERNS[n],self.canvas)
+                        self.buttons_pattern.addButton(b,n)
+                        b.setChecked(n==0)
+                        b.clicked.connect(lambda checked,k=PATTERNS[n]:setattr(self.canvas,'texture',k))
+                        if j:
+                            choices.addStretch()
+                        choices.addWidget(b)
+                    box.addLayout(choices)
+            if tool in ('Dither','Gradient','Pattern'):
+                line,slider,_=self.setting('Cell size' if tool=='Pattern' else 'Dot size',
+                                           1,16,1,self.set_cell)
+                self.cell_sliders.append(slider)
+                box.addLayout(line)
+            if tool=='Gradient':
+                line,self.level_slider,self.level_spin=self.setting(
+                    'Levels',2,65,33,lambda n:setattr(self.canvas,'levels',n),unit='')
+                self.level_slider.setToolTip('More levels give a smoother transition. Drag farther to spread it out.')
+                box.addLayout(line)
+            if tool=='Dither':
+                box.addWidget(label('The percentage sets the primary share.','hint'))
         return options
+
+    def change_gradient(self,mode):
+        self.canvas.gradient_mode=mode
+        self.zoom_label(self.canvas.zoom)
+
+    def set_cell(self,value):
+        self.canvas.cell=value
+        for slider in self.cell_sliders:
+            if slider.value()!=value:
+                slider.setValue(value)
+
+    def use_theme(self,checked):
+        theme(checked)
+        self.settings.setValue('dark',DARK)
+        self.settings.sync()
+        self.setStyleSheet(stylesheet())
+        self.brand.setPixmap(wordmark())
+        self.canvas.update_matte()
+        self.theme_btn._symbol='sun' if DARK else 'moon'
+        self.theme_btn.setToolTip('Use light mode' if DARK else 'Use dark mode')
+        self.theme_btn.setAccessibleName(self.theme_btn.toolTip())
+        for obj in self.findChildren(QPushButton):
+            if getattr(obj,'_symbol',None):
+                obj.setIcon(QIcon(glyph(obj._symbol,'#ffffff' if obj.objectName()=='save' else INK,
+                                         obj.iconSize().width())))
+        for obj in self.findChildren(QLabel):
+            if getattr(obj,'_symbol',None):
+                obj.setPixmap(glyph(obj._symbol,MUTED,obj._glyph_size))
+        for obj in self.buttons.values():
+            obj.icons=[glyph(obj.tool,c,21) for c in (INK,ACCENT)]
+        self.scheme.arrow=glyph('down',INK,16)
+        self.update()
+
+    def canvas_size(self,resizing=True):
+        self.canvas.finish()
+        dialog=SizeDialog(self,resizing)
+        try:
+            if dialog.exec_()!=QDialog.Accepted:
+                return
+            w,h=dialog.dimensions()
+            if resizing:
+                self.canvas.resize_artwork(w,h,dialog.anchors.checkedId())
+            else:
+                if not self.confirm():
+                    return
+                self.canvas.replace(blank(w,h),plain_tags(w,h))
+                self.path=None
+                self.modified()
+                self.select_tool('Pen')
+            if dialog.remember.isChecked():
+                self.settings.setValue('canvas',f'{w}x{h}')
+                self.settings.sync()
+            self.canvas.setFocus()
+        except (ValueError,MemoryError) as exc:
+            QMessageBox.warning(self,'Canvas size',str(exc) or 'Insufficient memory.')
+        finally:
+            dialog.deleteLater()
 
     def set_size(self, size):
         self.canvas.size_px = size
@@ -1942,8 +2887,11 @@ class Dotmoth(QMainWindow):
         if tool != 'Pick':
             self.previous_tool = tool
         self.canvas.tool = tool
+        self.zoom_label(self.canvas.zoom)
+        self.options.setFixedHeight({'Fill':66,'Pick':66,'Dither':93,'Pattern':100,'Gradient':100,'Pen':96}[tool])
         self.buttons[tool].setChecked(True)
         self.options.setCurrentIndex(TOOLS.index(tool))
+        self.side_scroll.verticalScrollBar().setValue(0)
         self.canvas.setFocus()
         self.canvas.update()
 
@@ -1966,6 +2914,9 @@ class Dotmoth(QMainWindow):
             button_.set_color(color)
         self.swatches.active = self.canvas.colors
         self.swatches.update()
+        self.hue.update()
+        for chip in self.buttons_pattern.buttons():
+            chip.update()
         for b in self.mix_buttons.buttons():
             b.update()
 
@@ -1996,6 +2947,9 @@ class Dotmoth(QMainWindow):
         self.sync_colors()
 
     def modified(self):
+        size=f'{self.canvas.image.width()} × {self.canvas.image.height()}'
+        self.resize_btn.setText(size + (' px' if len(size)<=11 else ''))
+        self.resize_btn.setFixedWidth(max(149,self.resize_btn.fontMetrics().horizontalAdvance(self.resize_btn.text())+44))
         self.back.setEnabled(bool(self.canvas.undo_items))
         self.forward.setEnabled(bool(self.canvas.redo_items))
         title = Path(self.path).name if self.path else 'Untitled'
@@ -2023,8 +2977,8 @@ class Dotmoth(QMainWindow):
                         return False
         try:
             write_png(self.canvas.image, path, self.canvas.tags)
-        except OSError as exc:
-            QMessageBox.critical(self, 'Could not save PNG', str(exc))
+        except (OSError,MemoryError) as exc:
+            QMessageBox.critical(self, 'Could not save PNG', str(exc) or 'Insufficient memory.')
             return False
         self.path = path
         self.last_dir = str(Path(path).parent)
@@ -2047,15 +3001,12 @@ class Dotmoth(QMainWindow):
         return decision == QMessageBox.Discard
 
     def new(self):
-        if self.confirm():
-            self.path = None
-            self.canvas.replace(blank(), plain_tags())
-            self.select_tool('Pen')
+        self.canvas_size(False)
 
     def load(self, path):
         try:
             image, transparent, tags = read_png(path, with_tags=True)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, MemoryError) as exc:
             QMessageBox.warning(self,'Could not open PNG',str(exc))
             return False
         if not self.confirm():
@@ -2064,7 +3015,7 @@ class Dotmoth(QMainWindow):
         if self.path and os.path.realpath(path) == os.path.realpath(self.path):
             try:
                 image, transparent, tags = read_png(path, with_tags=True)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, MemoryError) as exc:
                 QMessageBox.warning(self, 'Could not open PNG', str(exc))
                 return False
         # Alpha is flattened onto white. Ask for a fresh destination on save.
@@ -2075,7 +3026,7 @@ class Dotmoth(QMainWindow):
         return True
 
     def open_dialog(self):
-        path, _ = QFileDialog.getOpenFileName(self,'Open 400 × 400 PNG', self.last_dir,
+        path, _ = QFileDialog.getOpenFileName(self,'Open PNG', self.last_dir,
                                                'PNG image (*.png *.PNG)')
         if path:
             self.load(path)
@@ -2097,8 +3048,8 @@ class Dotmoth(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle('Using dotmoth')
         layout = QVBoxLayout(dialog)
-        layout.setSpacing(10)
-        layout.setContentsMargins(24,20,24,20)
+        layout.setSpacing(5)
+        layout.setContentsMargins(22,16,22,14)
         title = row(12)
         logo = label('')
         logo.setPixmap(pixels(MOTH,MOTH_INK,2))
@@ -2108,27 +3059,28 @@ class Dotmoth(QMainWindow):
         layout.addLayout(title)
         layout.addWidget(divider())
         text = label(
-            '<p>Left-click a swatch to set your primary color. Right-click or<br>'
-            'Shift-click for secondary. Use the same buttons on the canvas.<br>'
-            'Click either hex value for a custom color. Use white to erase.</p>'
-            '<p>Dither fills a solid area with both colors. The percentage is<br>'
-            'the primary share. Right-click to reverse the pattern.<br>'
-            'To change a dithered fill, undo it first and fill again.</p>'
-            '<p>Switch schemes to change the swatches and their preview.<br>'
-            'Paint already on the canvas stays the same. The landscape<br>'
-            'is a color picker and stays out of the saved PNG.</p>')
+            '<p>Left-click a swatch, the landscape or the hue strip for primary ink.<br>'
+            'Right-click for secondary. Click a hex value for the full color picker.<br>'
+            'Use white to erase. The moon or sun switches the interface theme.</p>'
+            '<p>Wiggle adds waves as you draw. Pixel perfect cleans up corners.<br>'
+            'Click the size at bottom left to crop or extend the canvas.</p>'
+            '<p>Drag inside a solid area for a gradient. Drag farther for a longer<br>'
+            'fade or raise Levels for a smoother one. Right-drag to reverse<br>'
+            'the colors. Press Esc to cancel a stroke or gradient.</p>')
         layout.addWidget(text)
         layout.addWidget(divider())
         for keys, use in (
             ('P   F   D   I','Pen, fill, dither, pick'),
+            ('G   /   T','Drag a gradient  /  Pattern fill'),
             ('[   ]   /   X','Pen size  /  Swap colors'),
             ('Ctrl + click','Sample from your drawing'),
             ('Wheel or − / +','Zoom  ·  Press 1 for actual size'),
             ('Space + drag','Pan  ·  Middle-drag also works'),
             ('Ctrl + Z   /   Ctrl + Shift + Z','Undo  /  Redo'),
-            ('Ctrl + N   /   Ctrl + O','New  /  Open 400 × 400 PNG'),
+            ('Ctrl + N   /   Ctrl + O','New  /  Open PNG'),
             ('Ctrl + S   /   Ctrl + Shift + S','Save  /  Save as PNG'),
             ('Ctrl + G','Preview and save a 4-second GIF'),
+            ('Ctrl + Alt + C   /   0','Resize canvas  /  Fit in window'),
         ):
             entry = row(18)
             a = label(keys, 'field')
@@ -2143,6 +3095,7 @@ class Dotmoth(QMainWindow):
         done.setDefault(True)
         layout.addWidget(done,0,Qt.AlignRight)
         dialog.exec_()
+        dialog.deleteLater()
 
     def hotkeys(self):
         self.keys = []
@@ -2151,6 +3104,8 @@ class Dotmoth(QMainWindow):
             ('Ctrl+Shift+S', lambda: self.save(True)), ('Ctrl+Z', self.canvas.undo),
             ('Ctrl+Shift+Z', lambda: self.canvas.undo(True)),
             ('Ctrl+Y', lambda: self.canvas.undo(True)), ('Ctrl+Q', self.close),
+            ('Ctrl+Alt+C',self.canvas_size), ('0',self.canvas.fit),
+            ('G',lambda:self.select_tool('Gradient')),('T',lambda:self.select_tool('Pattern')),
             ('F1', self.help), ('X', self.swap), ('Ctrl+G',self.wiggle),
             ('P',lambda: self.select_tool('Pen')), ('B',lambda: self.select_tool('Pen')),
             ('F',lambda: self.select_tool('Fill')), ('D',lambda: self.select_tool('Dither')),
@@ -2203,6 +3158,7 @@ def application():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
     app = QApplication(sys.argv)
     app.setApplicationName('dotmoth')
+    app.setApplicationVersion('1.2')
     app.setDesktopFileName('dotmoth')
     app.setStyle('Fusion')
     font = QFont('DejaVu Sans')

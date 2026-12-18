@@ -12,6 +12,9 @@ from PyQt5.QtTest import QTest as T
 from PIL import Image
 import dotmoth as m
 
+# Keep the tests independent of real user preferences.
+prefs = tempfile.TemporaryDirectory()
+m.QSettings.setPath(m.QSettings.NativeFormat, m.QSettings.UserScope, prefs.name)
 app = QApplication.instance() or m.application()
 
 left, right = Qt.LeftButton, Qt.RightButton
@@ -87,12 +90,12 @@ class Basics(unittest.TestCase):
             self.assertEqual(loaded.pixelColor(0,0).name(),'#ffffff')
             self.assertEqual(loaded.pixelColor(399,399).name(),'#803f49')
             Image.new('RGB',(50,80)).save(path)
-            with self.assertRaises(ValueError): m.read_png(path)
+            self.assertEqual(m.read_png(path)[0].size(),m.QSize(50,80))
             path.write_bytes(b'not a PNG image')
             with self.assertRaises(ValueError): m.read_png(path)
             with self.assertRaises(OSError): m.write_png(loaded,Path(tmp)/'missing'/'n.png')
     def test_palettes(self):
-        self.assertEqual(len(m.SCHEMES),12)
+        self.assertEqual(len(m.SCHEMES),18)
         for name,colors in m.SCHEMES:
             self.assertEqual(len(set(colors)),24)
             self.assertEqual((colors[0],colors[18]),('#000000','#ffffff'))
@@ -270,6 +273,7 @@ class Interactions(unittest.TestCase):
             self.key(Qt.Key_S, Qt.ControlModifier)
             expected=QImage(c.image)
             self.assertEqual(m.read_png(target)[0],expected)
+            QTimer.singleShot(40,lambda: app.activeModalWidget().accept())
             self.click(w.new_btn)
             self.assertEqual(c.image,m.blank())
             def choose_open():
@@ -280,10 +284,12 @@ class Interactions(unittest.TestCase):
             self.click(w.open_btn)
             self.assertEqual(c.image,expected)
             self.draw(0,3)
-            QTimer.singleShot(40,lambda: app.activeModalWidget().button(QMessageBox.Cancel).click())
+            QTimer.singleShot(25,lambda: app.activeModalWidget().accept())
+            QTimer.singleShot(90,lambda: app.activeModalWidget().button(QMessageBox.Cancel).click())
             w.new()
             self.assertNotEqual(c.image,m.blank())
-            QTimer.singleShot(40,lambda: app.activeModalWidget().button(QMessageBox.Discard).click())
+            QTimer.singleShot(25,lambda: app.activeModalWidget().accept())
+            QTimer.singleShot(90,lambda: app.activeModalWidget().button(QMessageBox.Discard).click())
             w.new()
             self.assertEqual(c.image,m.blank())
 

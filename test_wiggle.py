@@ -9,6 +9,9 @@ from PyQt5.QtTest import QTest as T
 from PyQt5.QtWidgets import QApplication, QLineEdit
 import dotmoth as m
 
+# Keep the tests independent of real user preferences.
+prefs = tempfile.TemporaryDirectory()
+m.QSettings.setPath(m.QSettings.NativeFormat, m.QSettings.UserScope, prefs.name)
 app = QApplication.instance() or m.application()
 
 def filled_shape(density,reverse=False):
