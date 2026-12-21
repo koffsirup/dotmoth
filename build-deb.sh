@@ -26,7 +26,7 @@ TryExec=/usr/bin/dotmoth
 Icon=dotmoth
 Terminal=false
 Categories=Graphics;2DGraphics;RasterGraphics;Qt;
-Keywords=Paint;Drawing;Dither;Palette;Pixel;PNG;GIF;Animation;
+Keywords=Paint;Drawing;Dither;Pattern;Palette;Pixel;PNG;GIF;Animation;
 StartupWMClass=dotmoth
 DESKTOP
 desktop-file-validate "$base/usr/share/applications/dotmoth.desktop"
@@ -50,7 +50,7 @@ for size,scale in [(128,5),(48,2)]:
         raise SystemExit('Could not save the application icon.')
 PY
 cat > "$base/usr/share/doc/dotmoth/README" <<'DOC'
-dotmoth 1.2
+dotmoth 1.3
 
 Launch dotmoth from your applications menu. You can also run dotmoth followed
 by a PNG filename. Press F1 to see the controls. The app runs offline.
@@ -74,7 +74,7 @@ The pen paints hard squares from 1 to 32 pixels wide. White erases a mark.
 Wiggle adds waves to a stroke. Pixel perfect skips redundant corner pixels.
 
 Fill paints a solid connected region. Dither sets the primary ink percentage.
-Pattern provides eight two-color textures. For Gradient, drag from the first
+Pattern provides 16 two-color textures. For Gradient, drag from the first
 ink to the second. Drag from the center outward in Radial mode. A longer drag
 spreads the fade out. Increase Levels for a smoother transition or Dot size
 for coarser texture. Right-drag to reverse the inks. Esc cancels a drag.
@@ -87,43 +87,45 @@ name. Undo history lasts only for the current drawing.
 
 Wiggle vision
 -------------
-Click Wiggle GIF or press Ctrl+G. A preview plays at 10 frames per second.
-Sketch looks like repeated hand drawing. Flow moves more smoothly. Strength
-sets the maximum movement per axis, from one to six pixels. New variation
-chooses another movement. Space toggles playback. Drag the time slider or
-use the arrow keys to inspect individual frames. Choose Save GIF to export
-an endlessly repeating four-second animation. The GIF export only uses the
-drawing. It leaves the original PNG and undo history alone.
+Click Wiggle GIF or press Ctrl+G. The animation loops every four seconds.
+Sketch gives a quick, irregular wobble. Flow moves more gently. Wiggle
+strength controls movement from zero to six pixels. New variation changes
+the movement. Space pauses playback. Drag the time slider or use the left
+and right arrow keys to inspect individual frames.
 
-Both the outlines and their fills follow the same movement. Dithered shapes
-move while the dots stay fixed on the canvas. A uniform fill has no edges
-to move. The PNG stores fill data, including gradients and patterns.
-Version 1.1 dither information is still supported. For third-party PNGs
-dotmoth can recognize some repeated two-by-two dither patterns.
+Use the Pattern tool to fill one or more shapes. In Wiggle GIF, choose a
+Pattern pan arrow to scroll all these fills left, right, up or down.
+Each tile moves a whole number of repeats in four seconds. Use zero wiggle
+strength to move only the patterns. Choose Off to keep the patterns still.
+The Dither and Gradient tools always keep their dots on a fixed grid.
 
-Save the PNG as well to continue editing later. A GIF can have up to 256
-colors in this editor. If necessary, the preview and GIF share one reduced
-palette so colors stay consistent throughout the loop.
+Choose 20 fps for smoother motion or 10 fps for a smaller file. Save GIF
+exports at the drawing's original dimensions. The PNG stays unchanged.
+The preview and export share one palette of up to 256 colors.
+
+Save a PNG for future editing. It stores the fill information for animation.
+Version 1.2 pattern fills and version 1.1 dither data still work. An ordinary
+flat PNG without this data has no named pattern regions to pan.
 
 The complete program is in /usr/share/dotmoth/dotmoth.py.
 It uses the system Python 3, PyQt5, NumPy and Pillow. No online services are used.
 DOC
 cat > "$base/DEBIAN/control" <<EOF
 Package: dotmoth
-Version: 1.2-1
+Version: 1.3-1
 Architecture: all
 Section: graphics
 Priority: optional
 Maintainer: dotmoth <dotmoth@localhost>
 Depends: python3 (>= 3.8), python3-pyqt5 (>= 5.12), python3-numpy (>= 1.17), python3-pil (>= 7.0), fonts-dejavu-core
 Installed-Size: $(du -sk "$base/usr" | cut -f1)
-Description: Pixel art editor with dithered gradients and looping GIFs
+Description: Pixel art editor with scrolling patterns and looping GIFs
  Draw with a hard square pen, pixel-perfect strokes and adjustable wiggle.
  Choose from eighteen color schemes or mix custom colors. Paint with solid
- fills, patterns and two-color gradients. Save PNGs and four-second GIFs.
+ fills, 16 patterns and two-color gradients. Save PNGs and four-second GIFs.
  Includes custom canvas sizes, zoom, undo and a light or dark interface.
 EOF
 (cd "$base" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums)
-package="build/dotmoth_1.2-1_all.deb"
+package="build/dotmoth_1.3-1_all.deb"
 dpkg-deb --root-owner-group -Zxz --build "$base" "$package"
 dpkg-deb --info "$package"

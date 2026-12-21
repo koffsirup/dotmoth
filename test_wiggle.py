@@ -196,7 +196,7 @@ class UserInterface(unittest.TestCase):
             d.modes.button(1).click()
             d.power.setValue(5)
             d.vary.click()
-            self.assertEqual(d.loop.settings,(5,1,104))
+            self.assertEqual(d.loop.settings,(5,1,104,'Off',20))
             QTimer.singleShot(60,lambda:app.activeModalWidget().reject())
             d.save_gif()
             self.assertFalse(d.playing)
@@ -212,7 +212,7 @@ class UserInterface(unittest.TestCase):
             path=Path(tmp)/'wiggly.gif'
             self.assertTrue(path.exists())
             with Image.open(path) as g:
-                self.assertEqual(g.n_frames,40)
+                self.assertEqual(g.n_frames,80)
                 self.assertEqual(g.info['loop'],0)
                 self.assertEqual(sum(f.info['duration'] for f in ImageSequence.Iterator(g)),4000)
             self.assertEqual(snapshot,c.snapshot())
@@ -236,7 +236,7 @@ class UserInterface(unittest.TestCase):
                 d.reject()
         QTimer.singleShot(180,inspect)
         T.keyClick(c,Qt.Key_G,Qt.ControlModifier)
-        self.assertEqual(observed,[39,0,True])
+        self.assertEqual(observed,[79,0,True])
         self.assertFalse(c.dirty())
 
 if __name__=='__main__':unittest.main(verbosity=2)

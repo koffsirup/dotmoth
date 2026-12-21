@@ -1,27 +1,43 @@
 # dotmoth
 
-A small, offline pixel art editor for Linux. Draw with a hard square pen, shade with two colors, and turn the picture into a four-second looping GIF. The outlines wiggle and the fills follow them. Dither dots keep their positions as the edges move.
+A small, offline pixel art editor for Linux. Draw with a square pen, shade with two inks and turn a still picture into a four-second looping GIF. Wiggle the outlines, slide patterns inside them, or do both at once.
 
-**[Download dotmoth 1.2 for Linux (.deb)](dotmoth_1.2-1_all.deb?raw=true)** · [Open the example PNG](moon-cat.png?raw=true) · [View the Python source](dotmoth.py)
+**[Download dotmoth 1.3 for Linux (.deb)](dotmoth_1.3-1_all.deb?raw=true)** · [Try the example PNG](moon-cat.png?raw=true) · [View the Python source](dotmoth.py)
 
-![A ghost cat floats above a lake at sunset. Its outline wobbles while the dots in its shading stay still.](moon-cat-wiggle.gif)
+![A black cat peeks over a teacup. The stars, ghost print and houndstooth tablecloth scroll left, while the moon keeps its dithered shading.](moon-cat-wiggle.gif)
 
 ## Get started
 
-On Pop!_OS, Ubuntu or Debian, download the package, open it with your software installer and choose **Install** or **Update**. Close any previous copy and launch **dotmoth** from your applications menu. Version 1.2 upgrades the existing package.
+On Pop!_OS, Ubuntu or Debian, close any running copy of dotmoth, download the package and open it with your software installer. Choose **Install** or **Update**, then launch **dotmoth** from the applications menu. Version 1.3 upgrades the existing package.
 
-To try the animation, save [moon-cat.png](moon-cat.png?raw=true), open it in dotmoth and click **Wiggle GIF**. Choose **Sketch** for a quick, uneven wobble or **Flow** for gentler movement. Adjust **Strength** or click **New variation**, then choose **Save GIF**.
+## New in 1.3
 
-## New in 1.2
+- **16 pattern fills.** Scales, honeycomb, houndstooth, spirals, stars, hearts, flowers and ghosts join slant, weave, dots, crosses, bricks, waves, zigzag and speckle.
+- **Pattern pan.** Choose one direction for all areas painted with the Pattern tool. Each texture travels a whole number of repeats so it wraps smoothly. Pan starts off. Dither and gradient dots stay anchored.
+- **Still outlines.** Move **Wiggle strength** to zero to animate only the textures. This also works on a pattern covering the entire canvas.
+- **Smoother loops.** The default 20 fps gives you 80 frames over four seconds. The 10 fps option gives you 40 frames and usually a smaller file. At either rate, the exporter preserves the pixel grid and can store only the parts of the picture that changed.
+
+## Try the moving patterns
+
+1. Save [the cat drawing](moon-cat.png?raw=true) and open it in dotmoth.
+2. Click **Wiggle GIF** and choose **Flow**. Set **Wiggle strength** to 2 px.
+3. Under **Pattern pan**, click the left arrow. Watch the stars, cup and tablecloth. Drag the strength slider to zero to see the prints move on their own.
+4. Pick **20 fps** and click **Save GIF**. Save your drawings as PNGs as well to keep the pattern information.
+
+![Wiggle GIF with Flow, strength 2 px, leftward pattern pan and 20 fps selected.](dotmoth-wiggle.png)
+
+For a new drawing, make a closed shape and fill it with **Pattern** first. The pan arrows become available when the picture contains a pattern. They also work with patterns saved in dotmoth 1.2 PNGs. A flat image from another editor can look patterned without containing any of the information dotmoth needs to move the print.
+
+## Drawing tools
 
 - **Custom canvas sizes.** Start with **New** or click the dimensions at bottom left to resize a drawing. Pick an anchor to control which part stays in place. Extra space is white. Undo restores cropped pixels. Check **Remember this size as the default** to use it next time. The initial default is 400 × 400.
 - **Linear and radial gradients.** Drag inside a solid area to preview the fade. The first point gets the primary ink. The last gets the secondary ink. In radial mode the drag starts at the center. Drag farther for a longer fade, raise **Levels** for smoother shading or increase **Dot size** for a chunkier texture. Right-drag to reverse the colors. Press **Esc** to cancel.
-- **Eight pattern fills.** Choose slant, weave, dots, crosses, bricks, waves, zigzag or speckle. The size setting is shared with dither and gradient.
+- **Pattern size.** Hover over a tile to see its name. Use **Cell size** to enlarge its features. This setting is shared with Dither and Gradient.
 - **Pen controls.** Increase **Wiggle** for a wavy line as you draw. Set it to zero for a steady pen. **Pixel perfect** removes extra corner pixels on diagonal strokes.
 - **More colors.** There are now 18 palettes. Drag on the rainbow strip to set a hue. Click either hex value to choose any color using HSV, RGB or a hex code.
 - **Dark mode.** Click the moon or sun in the toolbar. The editor remembers your choice and keeps the canvas and exported colors unchanged.
 
-![The dark dotmoth editor showing the radial gradient controls and the Orchid rain palette on a 512 × 400 canvas.](dotmoth-editor.png)
+![The dark editor showing the 16 pattern swatches and a kitten in a teacup on a 480 × 360 canvas.](dotmoth-editor.png)
 
 ## Try a two-color fill
 
@@ -58,7 +74,7 @@ To try the animation, save [moon-cat.png](moon-cat.png?raw=true), open it in dot
 - The PNG and GIF use the drawing’s actual dimensions. Very large drawings need more memory, especially for animation. GIF dimensions are limited to 65,535 pixels per side. Zooming out only reduces the on-screen preview.
 - Imported PNG transparency appears on white. The first save asks for a new file name.
 - The PNG includes dotmoth’s fill data. Version 1.1 dither data still works. If another program removes that information, dotmoth can recognize some simple repeating dither patterns. Keep the original PNG for reliable animation.
-- The loop runs for four seconds at 10 frames per second. Preview and export share one palette of up to 256 colors. A single fill covering the entire canvas has no edges to move.
+- Preview and export share one palette of up to 256 colors. For drawings with more colors, dotmoth reserves room for the inks used in patterned fills before reducing the other colors.
 
 <details>
 <summary>Installation from a terminal, source code and tests</summary>
@@ -68,7 +84,7 @@ To try the animation, save [moon-cat.png](moon-cat.png?raw=true), open it in dot
 Run these commands in the folder containing the installer.
 
 ```sh
-sudo apt install ./dotmoth_1.2-1_all.deb
+sudo apt install ./dotmoth_1.3-1_all.deb
 dotmoth
 ```
 

@@ -188,8 +188,142 @@ TILES = (0, 1, 9, 11)
 TAG_KEY = 'dotmoth-fill-v1'
 RECIPES = 'dotmoth-recipes'
 CUSTOM = 0x80000000
-NFRAMES, FRAME_MS = 40, 100
-PATTERNS = ('Slant', 'Weave', 'Dots', 'Crosses', 'Bricks', 'Waves', 'Zigzag', 'Speckle')
+# Whole pixel advances keep every tile crisp. One full loop always crosses
+# an integer number of complete repeats, including staggered rows.
+PAN_VECTORS = {'Off': (0,0), 'Left': (-1,0), 'Right': (1,0), 'Up': (0,-1), 'Down': (0,1)}
+RATES = (10,20)
+LOOP_MS = 4000
+PERIODS = {
+    'Slant': (5,5), 'Weave': (7,7), 'Dots': (6,12), 'Crosses': (7,7),
+    'Bricks': (10,10), 'Waves': (14,7), 'Zigzag': (8,6), 'Speckle': (16,16),
+}
+
+
+def motif(*rows):
+    """One seamless repeat. A # is the primary ink, a dot the secondary."""
+    return np.array([[cell=='#' for cell in line] for line in rows],dtype=bool)
+
+
+MOTIFS = {
+    'Scales': motif(
+        '.##.########.##.',
+        '..###......###..',
+        '..#...####...#..',
+        '.#..###..###..#.',
+        '##.##......##.##',
+        '#..#..####..#..#',
+        '####.##..##.####',
+        '...###....###...',
+        '##...#....#...##',
+        '.###..#..#..###.',
+        '...##.####.##...',
+        '##..#..##..#..##'),
+    'Honeycomb': motif(
+        '....###...',
+        '..##...##.',
+        '##.......#',
+        '#.........',
+        '#.........',
+        '#.........',
+        '##.......#',
+        '..##...##.',
+        '....###...',
+        '.....#....',
+        '.....#....',
+        '.....#....'),
+    'Houndstooth': motif(
+        '####.##.',
+        '######..',
+        '#####..#',
+        '####..##',
+        '.##.....',
+        '##......',
+        '#..#....',
+        '..##....'),
+    'Spirals': motif(
+        '###########.',
+        '#.........#.',
+        '#.#######.#.',
+        '#.#.....#.#.',
+        '#.#.###.#.#.',
+        '#.#.#.#.#.#.',
+        '#.#...#.#.#.',
+        '#.#####.#.#.',
+        '#.......#.#.',
+        '#########.#.',
+        '..........#.',
+        '............'),
+    'Stars': motif(
+        '.....#..........',
+        '.....#..........',
+        '....###.........',
+        '....###.........',
+        '..#######.......',
+        '###########.....',
+        '..#######.......',
+        '....###.........',
+        '....###.........',
+        '.....#.......#..',
+        '.....#.......#..',
+        '............###.',
+        '...........#####',
+        '............###.',
+        '.............#..',
+        '.............#..'),
+    'Hearts': motif(
+        '..........',
+        '..##..##..',
+        '.########.',
+        '.########.',
+        '.########.',
+        '..######..',
+        '...####...',
+        '....##....',
+        '..........',
+        '..........'),
+    'Flowers': motif(
+        '............',
+        '.....##.....',
+        '..##.##.##..',
+        '..########..',
+        '...#....#...',
+        '.###.##.###.',
+        '.###.##.###.',
+        '...#....#...',
+        '..########..',
+        '..##.##.##..',
+        '.....##.....',
+        '............'),
+    'Ghosts': motif(
+        '............',
+        '....####....',
+        '...######...',
+        '..########..',
+        '..##.##.##..',
+        '..##.##.##..',
+        '..########..',
+        '..###..###..',
+        '..########..',
+        '..########..',
+        '..##.##.##..',
+        '............'),
+}
+PERIODS.update((kind,(tile.shape[1],tile.shape[0])) for kind,tile in MOTIFS.items())
+PATTERNS = tuple(PERIODS)
+
+
+def pan_shift(spec,direction,frame,count):
+    """Return a displacement in paper pixels, before wrapping into the tile."""
+    dx,dy=PAN_VECTORS[direction]
+    if not (dx or dy):
+        return 0,0
+    span=PERIODS[spec[0]][int(bool(dy))]*spec[3]
+    # Aim for 20 px/s. A large tile still travels one complete repeat.
+    trips=max(1,(80+span//2)//span)
+    step=(frame*trips*span+count//2)//count
+    return dx*step,dy*step
+
+
 BAYER = np.array([[0]],dtype=np.int16)
 for _ in range(3):
     BAYER = np.block([[4*BAYER,4*BAYER+2],[4*BAYER+3,4*BAYER+1]])
@@ -309,6 +443,9 @@ def foreground(spec,x,y):
         return (v-np.abs(u%8-4))%6 < 2
     if kind=='Speckle':
         return SPECKLES[v%16,u%16]<72
+    if kind in MOTIFS:
+        tile=MOTIFS[kind]
+        return tile[v%tile.shape[0],u%tile.shape[1]]
     raise ValueError('Unknown fill pattern.')
 
 
@@ -624,26 +761,34 @@ class Wiggle:
             base[legacy]^=((material&0xffffff)*bits)[legacy]
         base[material>=CUSTOM]=0
         self.materials=(base.astype(np.uint64)|(material.astype(np.uint64)<<24)).ravel()
-        self.fixed=bool((self.materials==self.materials[0]).all())
-        # Pick a single shared palette, including alternate inks that only
-        # become visible when a boundary moves.
-        extra=[]
-        for code in np.unique(material[material>=CUSTOM]):
-            extra.extend(self.programs[int(code)-CUSTOM][1:3])
+        self.uniform=bool((self.materials==self.materials[0]).all())
+        # Reserve both inks, including those first exposed when a tiny fill
+        # pans. Ignore unused recipes left behind after painting over a fill.
+        inks=[]
+        self.patterns={}
+        active,counts=np.unique(material[material>=CUSTOM],return_counts=True)
+        for idx in np.argsort(-counts):
+            code=int(active[idx])
+            rec=self.programs[code-CUSTOM]
+            inks.extend(rec[1:3])
+            if rec[0] in PATTERNS:
+                self.patterns[code]=rec
         if legacy.any():
-            extra.extend(np.unique((rgb[legacy]^material[legacy])&0xffffff).tolist())
-        colors=np.union1d(np.unique(rgb),np.asarray(extra,dtype=np.uint32))
-        self.reduced=len(colors)>256
-        if not self.reduced:
-            self.palette=np.column_stack([(colors>>b)&255 for b in (16,8,0)]).astype(np.uint8)
-            self.indices=np.searchsorted(colors,self.rgb).astype(np.uint8)
-        else:
-            pixels=np.stack([(rgb>>b)&255 for b in (16,8,0)],axis=2).astype(np.uint8)
-            q=Image.fromarray(pixels).quantize(256,method=0,dither=0)
-            self.indices=np.asarray(q).ravel()
-            self.palette=np.asarray(q.getpalette(),dtype=np.uint8).reshape(-1,3)
+            inks.extend(np.unique(rgb[legacy]).tolist())
+            inks.extend(np.unique((rgb[legacy]^material[legacy])&0xffffff).tolist())
+        self.make_palette(rgb,inks)
         self.table=[0xff000000|(int(r)<<16)|(int(g)<<8)|int(b) for r,g,b in self.palette]
         self.color_ids={c&0xffffff:i for i,c in enumerate(self.table)}
+
+        # One tiny index tile per active pattern. The texture is evaluated
+        # at the destination, independently of how its boundary is moving.
+        self.tiles={}
+        for code,spec in self.patterns.items():
+            width,height=PERIODS[spec[0]]
+            y,x=np.ogrid[:height,:width]
+            cell=describe(spec[0],'#000000','#ffffff')
+            self.tiles[code]=np.where(foreground(cell,x,y),self.color_id(spec[1]),
+                                      self.color_id(spec[2])).astype(np.uint8)
         self._trace_fine_lines(rgb,material)
         self.interior=np.zeros((self.h,self.w),dtype=bool)
         if min(self.w,self.h)<3:
@@ -654,6 +799,46 @@ class Wiggle:
         self.frames={}
         self.settings=None
         self.configure()
+
+    def make_palette(self,rgb,inks):
+        """Preserve exact colors whenever possible and use one palette throughout."""
+        colors=np.union1d(np.unique(rgb),np.asarray(inks,dtype=np.uint32))
+        self.reduced=len(colors)>256
+        def channels(values):
+            return np.stack([(values>>b)&255 for b in (16,8,0)],axis=-1).astype(np.uint8)
+        if not self.reduced:
+            self.palette=channels(colors)
+            self.indices=np.searchsorted(colors,self.rgb).astype(np.uint8)
+            return
+
+        # For a busy imported picture keep the actual inks used to animate
+        # fills. Median cut then spends its budget on the other pixels.
+        reserved=np.array(sorted(list(dict.fromkeys(inks))[:96]),dtype=np.uint32)
+        budget=256-len(reserved)
+        if len(reserved):
+            protected=np.isin(self.rgb,reserved)
+            remaining=self.rgb[~protected]
+            self.indices=np.empty(self.n,dtype=np.uint8)
+            self.indices[protected]=np.searchsorted(reserved,self.rgb[protected])
+        else:
+            protected=None
+            remaining=self.rgb
+        if remaining.size:
+            # Pad the last row for Pillow, with a color already in the image.
+            width=min(len(remaining),2048)
+            pad=(-len(remaining))%width
+            samples=np.pad(remaining,(0,pad),mode='edge') if pad else remaining
+            source=Image.fromarray(channels(samples.reshape(-1,width)))
+            q=source.quantize(budget,method=0,dither=0)
+            mapped=np.asarray(q).ravel()[:len(remaining)]
+            table=np.asarray(q.getpalette(),dtype=np.uint8).reshape(-1,3)[:budget]
+            self.palette=np.vstack((channels(reserved),table))
+            if protected is None:
+                self.indices=mapped
+            else:
+                self.indices[~protected]=mapped+len(reserved)
+        else:
+            self.palette=channels(reserved)
 
     def color_id(self,value):
         code=int(value)
@@ -685,9 +870,6 @@ class Wiggle:
                 grown[1:-1,1:-1] |= near[view] & (lab[view]==mid)
             near = grown
         self.tips = near.ravel()
-        self.frames = {}
-        self.settings = None
-        self.configure()
 
     def _trace_fine_lines(self, rgb, material):
         # Pull sampling can skip a single-pixel stroke when it is compressed.
@@ -719,17 +901,27 @@ class Wiggle:
         self.link_a = np.concatenate(a)
         self.link_b = np.concatenate(b)
 
-    def configure(self, amount=3, style=0, seed=103):
-        settings = (amount,style,seed)
+    def configure(self, amount=3, style=0, seed=103, pan='Off', fps=10):
+        if fps not in RATES or pan not in PAN_VECTORS:
+            raise ValueError('Unsupported GIF settings.')
+        if not self.patterns:
+            pan='Off'
+        settings = (amount,style,seed,pan,fps)
         if self.settings == settings:
             return
         self.settings = settings
         self.frames.clear()
         self.amount = amount
-        # Every frequency completes an integer number of cycles over 4 s.
-        # The last frame is one time step before the first, with no hold.
+        self.pan=pan
+        self.fps=fps
+        self.frame_ms=1000//fps
+        self.nframes=LOOP_MS//self.frame_ms
+        self.wiggling=bool(amount) and not self.uniform
+        self.fixed=not self.wiggling and self.pan=='Off'
+        # Sample the same four-second trajectory at either frame rate.
+        # All frequencies are integral, with no duplicate endpoint.
         freq = (2,4,5,7,9,12,15) if style == 0 else (1,2,3,4)
-        t = 2*np.pi*np.arange(NFRAMES)[:,None]*np.array(freq)[None,:]/NFRAMES
+        t = 2*np.pi*np.arange(self.nframes)[:,None]*np.array(freq)[None,:]/self.nframes
         self.weights = (np.concatenate([np.cos(t),np.sin(t)],axis=1)/np.sqrt(len(freq))).astype(np.float32)
         rng = np.random.default_rng(seed)
         self.layers = []
@@ -745,7 +937,7 @@ class Wiggle:
 
     def displacement(self, frame):
         out = np.zeros((2,self.h,self.w),dtype=np.float32)
-        weights = self.weights[frame % NFRAMES]
+        weights = self.weights[frame % self.nframes]
         for layer in self.layers:
             # Smooth the motion, never the artwork. PIL mode F keeps subpixel
             # precision until the final sampling of the original pixel grid.
@@ -816,19 +1008,54 @@ class Wiggle:
             src[ids] = src[choice]
         return src
 
+    def pattern_at(self,code,x,y,i):
+        spec=self.patterns[code]
+        ax,ay=pan_shift(spec,self.pan,i,self.nframes)
+        size=spec[3]
+        tile=self.tiles[code]
+        u=((x-spec[9]-ax)//size)%tile.shape[1]
+        v=((y-spec[10]-ay)//size)%tile.shape[0]
+        return tile[v,u]
+
+    def render_patterns(self,result,src,i):
+        # Look up the material at the moving source, then sample the tile
+        # at the destination. Never translate a raster cut from the drawing.
+        if self.uniform:
+            y,x=np.ogrid[:self.h,:self.w]
+            return self.pattern_at(int(self.codes[0]),x,y,i).ravel()
+        codes=self.codes if src is None else self.codes[src]
+        if len(self.patterns)<=4:
+            for code in self.patterns:
+                indices=np.flatnonzero(codes==code)
+                y,x=np.divmod(indices,self.w)
+                result[indices]=self.pattern_at(code,x,y,i)
+        else:
+            # Group once, avoiding a full canvas scan per fill in busy art.
+            ids=np.flatnonzero(codes>=CUSTOM)
+            labels=codes[ids]
+            order=np.argsort(labels,kind='stable')
+            ids,labels=ids[order],labels[order]
+            for code in self.patterns:
+                lo,hi=np.searchsorted(labels,[code,code+1])
+                indices=ids[lo:hi]
+                y,x=np.divmod(indices,self.w)
+                result[indices]=self.pattern_at(code,x,y,i)
+        return result
+
     def frame(self,number):
-        i=0 if self.fixed else number%NFRAMES
-        if i not in self.frames:
-            if self.fixed:
-                result=self.indices
-            else:
-                src=self.source_map(i)
-                dest=self.grid
-                # Prefer the existing ink at the same paper coordinate where
-                # the fill is unchanged. Only compute newly covered pixels.
-                same=(self.materials[src]==self.materials)
+        i=0 if self.fixed else number%self.nframes
+        if i in self.frames:
+            return self.frames[i]
+        result=self.indices
+        src=None
+        if not self.fixed:
+            if not self.uniform:
                 result=self.indices.copy()
-                moved=dest[~same]
+            if self.wiggling:
+                src=self.source_map(i)
+                # Use the unmodified bitmap where the material has not
+                # changed. Stationary dither and gradients never shimmer.
+                moved=self.grid[self.materials[src]!=self.materials]
                 mapped=src[moved]
                 result[moved]=self.indices[mapped]
                 marks=self.codes[mapped]
@@ -845,14 +1072,18 @@ class Wiggle:
                     result[b[switch]]=ids[rev.ravel()]
                 custom=marks>=CUSTOM
                 for code in np.unique(marks[custom]):
+                    if self.pan!='Off' and int(code) in self.patterns:
+                        continue
                     spec=self.programs[int(code)-CUSTOM]
                     target=moved[marks==code]
                     x,y=(target%self.w).astype(np.int64),(target//self.w).astype(np.int64)
                     result[target]=np.where(foreground(spec,x,y),self.color_id(spec[1]),
                                             self.color_id(spec[2]))
-            if len(self.frames)>=max(1,48000000//self.n):
-                self.frames.pop(next(iter(self.frames)))
-            self.frames[i]=result.reshape(self.h,self.w)
+            if self.pan!='Off':
+                result=self.render_patterns(result,src,i)
+        if len(self.frames)>=max(1,48000000//self.n):
+            self.frames.pop(next(iter(self.frames)))
+        self.frames[i]=result.reshape(self.h,self.w)
         return self.frames[i]
 
     def preview(self,number):
@@ -862,26 +1093,62 @@ class Wiggle:
         return image
 
     def _gif_parts(self,progress=None):
-        # Write one palette and stream individual compressed frames. This
-        # bounds export memory even when the entire loop will not fit in RAM.
+        """Stream indexed frames with a shared palette and exact pixel deltas."""
         palette=self.palette.tobytes().ljust(768,b'\0')
-        count=1 if self.fixed else NFRAMES
-        for i in range(count):
-            if progress is not None and not progress(i):
-                raise InterruptedError()
-            frame=Image.frombytes('P',(self.w,self.h),self.frame(i).tobytes())
+        count=1 if self.fixed else self.nframes
+        delay=LOOP_MS//count//10
+
+        def compress(pixels):
+            height,width=pixels.shape
+            frame=Image.frombytes('P',(width,height),pixels.tobytes())
             frame.putpalette(palette)
             buf=io.BytesIO()
-            frame.save(buf,format='GIF',optimize=False)
+            frame.save(buf,format='GIF',optimize=False,interlace=False)
             encoded=buf.getvalue()
             header=13+(3*(2<<(encoded[10]&7)) if encoded[10]&128 else 0)
             if encoded[header:header+1]!=b',' or encoded[-1:]!=b';':
                 raise OSError('Unexpected single-frame GIF encoding.')
+            return encoded[6:header],encoded[header:-1]
+
+        previous=None
+        for i in range(count):
+            if progress is not None and not progress(i):
+                raise InterruptedError()
+            pixels=self.frame(i)
+            left=top=0
+            block=pixels
+            mask=None
+            if previous is not None:
+                different=pixels!=previous
+                rows=np.flatnonzero(different.any(axis=1))
+                if rows.size:
+                    cols=np.flatnonzero(different.any(axis=0))
+                    top,left=int(rows[0]),int(cols[0])
+                    bounds=np.s_[top:rows[-1]+1,left:cols[-1]+1]
+                    block=pixels[bounds]
+                    mask=different[bounds]
+                else:
+                    # Keep exact frame timing even when pixel rounding
+                    # happens to give two identical consecutive frames.
+                    block=pixels[:1,:1]
+            screen,descriptor=compress(block)
+            transparent=False
             if i==0:
-                yield b'GIF89a'+encoded[6:header]+b'!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00'
-            delay=(FRAME_MS*NFRAMES//count)//10
-            yield b'!\xf9\x04\x04'+delay.to_bytes(2,'little')+b'\x00\x00'
-            yield encoded[header:-1]
+                yield b'GIF89a'+screen+b'!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00'
+            elif mask is not None and len(self.palette)<256 and np.count_nonzero(mask)<.80*mask.size:
+                # Index 255 is free only when all colors fit in 0..254.
+                # Keep the smaller encoding. No actual ink is sacrificed.
+                delta=np.where(mask,block,np.uint8(255))
+                _,candidate=compress(delta)
+                if len(candidate)<len(descriptor):
+                    descriptor=candidate
+                    transparent=True
+            # Disposal 1 keeps the last frame. A fully opaque first frame
+            # resets everything at the seam, including the drawing edges.
+            yield (b'!\xf9\x04'+bytes([5 if transparent else 4])+delay.to_bytes(2,'little')
+                   +bytes([255 if transparent else 0,0]))
+            yield b','+left.to_bytes(2,'little')+top.to_bytes(2,'little')+descriptor[5:]
+            previous=pixels
         yield b';'
 
     def encode(self):
@@ -1282,6 +1549,7 @@ class Stroke:
 
 
 class Canvas(QWidget):
+    drawingChanged=pyqtSignal()
     changed=pyqtSignal()
     picked=pyqtSignal(str,int)
     coords=pyqtSignal(str)
@@ -1335,6 +1603,7 @@ class Canvas(QWidget):
         self.image=image
         self.tags=tags if tags is not None else guess_tags(image)
         self.mark_saved()
+        self.drawingChanged.emit()
         self.undo_items.clear()
         self.redo_items.clear()
         self.fit()
@@ -1985,6 +2254,7 @@ def stylesheet():
     QPushButton#outlined:checked, QPushButton#outlined:checked:hover, QPushButton#outlined:checked:focus {
         background: %s; color: %s; border-color: %s;
     }
+    QPushButton#outlined:disabled {color: %s; border-color: %s;}
     QSlider::groove:horizontal {background: %s;}
     QSlider::sub-page:horizontal {background: %s;}
     QSlider::handle:horizontal {background: %s; border-color: %s;}
@@ -1995,7 +2265,7 @@ def stylesheet():
     QScrollBar::handle:vertical {background: %s; border-radius: 4px; min-height: 32px;}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0px;}
     ''' % (BASE,LINE,INK,ACCENT,BASE,INK,LILAC,ACCENT,PAPER,PAPER,LINE,MATTE,
-           MUTED,INK,BASE,INK,LINE,HOVER,ACCENT,LILAC,ACCENT,ACCENT,LINE,ACCENT,
+           MUTED,INK,BASE,INK,LINE,HOVER,ACCENT,LILAC,ACCENT,ACCENT,MUTED,LINE,LINE,ACCENT,
            ACCENT,ACCENT,MUTED,PAPER,LINE)
 
 
@@ -2242,7 +2512,6 @@ class WiggleDialog(QDialog):
                            name='outlined',width=34,height=30,size=18)
         controls.addWidget(self.play)
         self.timeline = QSlider(Qt.Horizontal)
-        self.timeline.setRange(0,NFRAMES-1)
         self.timeline.setFocusPolicy(Qt.NoFocus)
         self.timeline.setAccessibleName('Preview frame')
         self.timeline.setToolTip('Drag to inspect a frame  ·  Left and right arrows step through frames')
@@ -2250,7 +2519,7 @@ class WiggleDialog(QDialog):
         self.timeline.valueChanged.connect(self.seek)
         controls.addWidget(self.timeline,1)
         self.timecode = label('0.0 / 4.0 s','coordinates')
-        self.timecode.setFixedWidth(85)
+        self.timecode.setFixedWidth(98)
         self.timecode.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         controls.addWidget(self.timecode)
         stage_layout.addLayout(controls)
@@ -2263,7 +2532,7 @@ class WiggleDialog(QDialog):
         panel.setFixedWidth(264)
         opts = column()
         panel.setLayout(opts)
-        opts.setContentsMargins(20,21,20,18)
+        opts.setContentsMargins(20,17,20,17)
         title = row(9)
         wiggle = label('')
         wiggle.setPixmap(glyph('wiggle', ACCENT, 24))
@@ -2271,58 +2540,96 @@ class WiggleDialog(QDialog):
         title.addWidget(label('Wiggle vision','movieTitle'))
         title.addStretch()
         opts.addLayout(title)
-        opts.addSpacing(8)
+        opts.addSpacing(5)
         opts.addWidget(label(f'4 s loop  ·  {self.loop.w} × {self.loop.h} px','hint'))
-        opts.addSpacing(18)
+        opts.addSpacing(12)
         opts.addWidget(divider())
-        opts.addSpacing(18)
+        opts.addSpacing(12)
         opts.addWidget(label('Motion','field'))
-        opts.addSpacing(8)
+        opts.addSpacing(6)
         self.modes = QButtonGroup(self)
         motion = row(8)
         for i,title in enumerate(('Sketch','Flow')):
-            opt = button(None, ('Hand-drawn wobble','Smooth rolling motion')[i],
-                         self.refresh, title,'outlined',108,34)
+            opt = button(None, ('Quick, irregular redraws','Smooth, continuous movement')[i],
+                         self.refresh, title,'outlined',108,32)
             opt.setCheckable(True)
             self.modes.addButton(opt,i)
             opt.setChecked(i==style)
             motion.addWidget(opt)
         opts.addLayout(motion)
-        opts.addSpacing(7)
-        self.description = label('','hint')
-        opts.addWidget(self.description)
-        opts.addSpacing(20)
+        opts.addSpacing(12)
         strength = row()
-        strength.addWidget(label('Strength','field'))
+        strength.addWidget(label('Wiggle strength','field'))
         strength.addStretch()
         self.amount_text = label('', 'caption')
         strength.addWidget(self.amount_text)
         opts.addLayout(strength)
-        opts.addSpacing(7)
+        opts.addSpacing(6)
         self.power = QSlider(Qt.Horizontal)
-        self.power.setRange(1,6)
+        self.power.setRange(0,6)
         self.power.setValue(amount)
         self.power.setFocusPolicy(Qt.TabFocus)
         self.power.setAccessibleName('Wiggle strength in pixels')
-        self.power.setToolTip('Maximum shift along each axis')
+        self.power.setToolTip('Set to 0 for a still outline with moving patterns.')
         self.power.valueChanged.connect(self.refresh)
         opts.addWidget(self.power)
-        opts.addSpacing(17)
-        self.vary = button('shuffle','Try a different movement with the same settings',
-                           self.remix,'New variation','outlined',224,33,18)
+        opts.addSpacing(10)
+        self.vary = button('shuffle','Try another movement with the same settings',
+                           self.remix,'New variation','outlined',224,31,18)
         opts.addWidget(self.vary)
-        opts.addSpacing(16)
+        opts.addSpacing(12)
         opts.addWidget(divider())
         opts.addSpacing(12)
-        if self.loop.fixed:
-            note = 'A uniform fill stays still. Draw a line or shape to see it wiggle.'
-        elif self.loop.reduced:
-            note = 'This image has over 256 colors. Preview and GIF use the same reduced palette.'
-        else:
-            note = 'Dither dots stay in place while the outlines and fills move together.'
-        self.note = label(note,'hint')
+        pan_row=row()
+        pan_row.addWidget(label('Pattern pan','field'))
+        pan_row.addStretch()
+        self.pan_text=label('','caption')
+        pan_row.addWidget(self.pan_text)
+        opts.addLayout(pan_row)
+        opts.addSpacing(6)
+        self.pan_buttons=QButtonGroup(self)
+        directions=row(6)
+        has_pattern=bool(self.loop.patterns)
+        selected=editor.pattern_pan if has_pattern else 'Off'
+        for i,(key,title) in enumerate(zip(PAN_VECTORS,('Off','←','→','↑','↓'))):
+            tip='Keep all patterns still' if not i else 'Pan all pattern fills '+key.lower()
+            if i and not has_pattern:
+                tip='Use Pattern to fill an area before panning.'
+            opt=button(None,tip,self.refresh,title,'outlined',44 if not i else 39,32)
+            opt.setCheckable(True)
+            opt.setChecked(key==selected)
+            opt.setAccessibleName('Pattern pan '+key.lower())
+            opt.setEnabled(has_pattern or not i)
+            if i:
+                font=opt.font()
+                font.setPixelSize(19)
+                opt.setFont(font)
+            self.pan_buttons.addButton(opt,i)
+            directions.addWidget(opt)
+        opts.addLayout(directions)
+        opts.addSpacing(12)
+        rate_row=row()
+        rate_row.addWidget(label('Frame rate','field'))
+        rate_row.addStretch()
+        self.rate_text=label('','caption')
+        rate_row.addWidget(self.rate_text)
+        opts.addLayout(rate_row)
+        opts.addSpacing(6)
+        self.rates=QButtonGroup(self)
+        rates=row(8)
+        for fps in RATES:
+            opt=button(None,f'{fps*4} frames in a four-second loop',self.refresh,
+                       f'{fps} fps','outlined',108,32)
+            opt.setCheckable(True)
+            opt.setChecked(fps==editor.gif_fps)
+            self.rates.addButton(opt,fps)
+            rates.addWidget(opt)
+        opts.addLayout(rates)
+        opts.addSpacing(9)
+        self.note = label('','hint')
         self.note.setWordWrap(True)
-        self.note.setFixedWidth(224)
+        self.note.setFixedSize(224,45)
+        self.note.setAlignment(Qt.AlignLeft|Qt.AlignTop)
         opts.addWidget(self.note)
         opts.addStretch()
         actions = row(8)
@@ -2350,18 +2657,45 @@ class WiggleDialog(QDialog):
     def refresh(self):
         mode = self.modes.checkedId()
         amount = self.power.value()
-        self.amount_text.setText(f'{amount} px')
-        self.description.setText(('Quick, irregular redraws.','Smooth, continuous movement.')[mode])
+        fps=self.rates.checkedId()
+        pan=tuple(PAN_VECTORS)[self.pan_buttons.checkedId()]
+        elapsed=self.position*self.loop.frame_ms
+        self.amount_text.setText(f'{amount} px' if amount else 'Off')
+        self.pan_text.setText(pan)
+        self.rate_text.setText('Smooth' if fps==20 else 'Compact')
+        self.vary.setEnabled(bool(amount) and not self.loop.uniform)
         self.editor.motion = (amount,mode,self.seed)
-        self.loop.configure(*self.editor.motion)
-        self.show_frame(self.position)
+        self.editor.pattern_pan=pan
+        self.editor.gif_fps=fps
+        self.loop.configure(*self.editor.motion,pan=pan,fps=fps)
+        self.timeline.blockSignals(True)
+        self.timeline.setRange(0,self.loop.nframes-1)
+        self.timeline.blockSignals(False)
+        if self.loop.fixed and self.loop.patterns:
+            note='Pick an arrow to pan this pattern, even with wiggle off.'
+        elif self.loop.fixed:
+            note='Nothing is moving. Add a line or pattern, or turn up the wiggle.'
+        elif not self.loop.patterns:
+            note='Use the Pattern tool in the editor to enable panning.'
+        elif pan=='Off':
+            note='Patterns stay still. Pick an arrow to move them all together.'
+        else:
+            note='Patterns pan '+pan.lower()+'. Dither dots and gradients stay in place.'
+        if self.loop.reduced:
+            note+=' GIF uses 256 colors.'
+        self.note.setText(note)
+        self.show_frame(elapsed//self.loop.frame_ms)
+        if self.playing:
+            self.start_frame=self.position
+            self.clock.restart()
+            self.timer.start(self.loop.frame_ms)
 
     def remix(self):
         self.seed += 1
         self.refresh()
 
     def show_frame(self, number):
-        self.position = number % NFRAMES
+        self.position = number % self.loop.nframes
         frame=self.loop.preview(self.position)
         scale=400/max(frame.width(),frame.height())
         if scale!=1:
@@ -2371,7 +2705,7 @@ class WiggleDialog(QDialog):
         self.timeline.blockSignals(True)
         self.timeline.setValue(self.position)
         self.timeline.blockSignals(False)
-        self.timecode.setText(f'{self.position*FRAME_MS/1000:.1f} / 4.0 s')
+        self.timecode.setText(f'{self.position*self.loop.frame_ms/1000:.2f} / 4.0 s')
 
     def seek(self, number):
         self.pause()
@@ -2394,10 +2728,10 @@ class WiggleDialog(QDialog):
         self.play.setAccessibleName('Pause preview')
         self.start_frame = self.position
         self.clock.start()
-        self.timer.start(FRAME_MS)
+        self.timer.start(self.loop.frame_ms)
 
     def tick(self):
-        number = (self.start_frame + (self.clock.elapsed()+2)//FRAME_MS) % NFRAMES
+        number = (self.start_frame + (self.clock.elapsed()+2)//self.loop.frame_ms) % self.loop.nframes
         if self.playing and number != self.position:
             self.show_frame(number)
 
@@ -2422,7 +2756,7 @@ class WiggleDialog(QDialog):
                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
                     if choice != QMessageBox.Yes:
                         return
-            progress=QProgressDialog('Saving GIF…','Cancel',0,NFRAMES,self)
+            progress=QProgressDialog('Saving GIF…','Cancel',0,self.loop.nframes,self)
             progress.setWindowModality(Qt.WindowModal)
             progress.setMinimumDuration(350)
             def update(n):
@@ -2460,6 +2794,9 @@ class Dotmoth(QMainWindow):
         self.canvas = Canvas(*default_canvas(self.settings))
         self.scheme_index = 0
         self.motion = (3,0,103)
+        self.gif_fps = 20
+        self.pattern_pan = 'Off'
+        self.canvas.drawingChanged.connect(self.reset_pan)
         self.slots = [0, 18]
         self.previous_tool = 'Pen'
         self.setWindowIcon(QIcon(pixels(MOTH,MOTH_INK,6)))
@@ -2555,6 +2892,9 @@ class Dotmoth(QMainWindow):
         for b,txt,wide in ((self.new_btn,'New',72),(self.open_btn,'Open',80)):
             b.setText('' if width < 864 else txt)
             b.setFixedWidth(34 if width < 864 else wide)
+
+    def reset_pan(self):
+        self.pattern_pan='Off'
 
     def wiggle(self):
         self.canvas.finish()
@@ -2792,7 +3132,7 @@ class Dotmoth(QMainWindow):
                     choices.addWidget(b)
                 box.addLayout(choices)
             if tool=='Pattern':
-                for i in range(2):
+                for i in range(len(PATTERNS)//4):
                     choices=row()
                     for j in range(4):
                         n=i*4+j
@@ -2888,7 +3228,7 @@ class Dotmoth(QMainWindow):
             self.previous_tool = tool
         self.canvas.tool = tool
         self.zoom_label(self.canvas.zoom)
-        self.options.setFixedHeight({'Fill':66,'Pick':66,'Dither':93,'Pattern':100,'Gradient':100,'Pen':96}[tool])
+        self.options.setFixedHeight({'Fill':66,'Pick':66,'Dither':93,'Pattern':160,'Gradient':100,'Pen':96}[tool])
         self.buttons[tool].setChecked(True)
         self.options.setCurrentIndex(TOOLS.index(tool))
         self.side_scroll.verticalScrollBar().setValue(0)
@@ -3048,8 +3388,8 @@ class Dotmoth(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle('Using dotmoth')
         layout = QVBoxLayout(dialog)
-        layout.setSpacing(5)
-        layout.setContentsMargins(22,16,22,14)
+        layout.setSpacing(4)
+        layout.setContentsMargins(22,12,22,12)
         title = row(12)
         logo = label('')
         logo.setPixmap(pixels(MOTH,MOTH_INK,2))
@@ -3066,7 +3406,9 @@ class Dotmoth(QMainWindow):
             'Click the size at bottom left to crop or extend the canvas.</p>'
             '<p>Drag inside a solid area for a gradient. Drag farther for a longer<br>'
             'fade or raise Levels for a smoother one. Right-drag to reverse<br>'
-            'the colors. Press Esc to cancel a stroke or gradient.</p>')
+            'the colors. Press Esc to cancel a stroke or gradient.</p>'
+            '<p>In Wiggle GIF, use the arrows to pan all Pattern fills together.<br>'
+            'Set wiggle strength to zero for moving patterns alone.</p>')
         layout.addWidget(text)
         layout.addWidget(divider())
         for keys, use in (
@@ -3158,7 +3500,7 @@ def application():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
     app = QApplication(sys.argv)
     app.setApplicationName('dotmoth')
-    app.setApplicationVersion('1.2')
+    app.setApplicationVersion('1.3')
     app.setDesktopFileName('dotmoth')
     app.setStyle('Fusion')
     font = QFont('DejaVu Sans')

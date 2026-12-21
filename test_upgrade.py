@@ -87,7 +87,7 @@ class Materials(unittest.TestCase):
             self.assertTrue(data.any() and not data.all())
             np.testing.assert_array_equal(data,data[::3,::3].repeat(3,0).repeat(3,1))
             patterns.add(data.tobytes())
-        self.assertEqual(len(patterns),11)
+        self.assertEqual(len(patterns),19)
 
     def test_animation_respects_texture_at_moving_edges(self):
         for kind in ('Linear','Radial','Dither')+m.PATTERNS:
